@@ -3919,23 +3919,38 @@
       // mismatch, the three Employment Act guardrails for this row, and the monthly OT total (which
       // this row contributes to).
       function onRowChanged() {
-        // restDay has no live checkbox (see dataset.restDay's own comment above) — but a reviewer
-        // typing in BOTH a real start and end time is itself the signal this day WAS actually
-        // worked, whether it's the declared weekly rest day or a public holiday auto-filled blank
-        // (see detectAndInsertMissingDays). Without this, rowNetHours keeps returning null for the
-        // typed times (short-circuits on dataset.restDay==='1' before ever looking at the fields),
-        // which silently drops the typed times from OT, rest-day-worked pay, AND the public-holiday-
-        // worked bonus alike — the reviewer's edit would have no effect at all. One-way: once real
-        // times are entered this row is treated as worked from here on, even if a field is cleared
-        // again afterwards (matches resetRowToDefault's own one-way "Default" button elsewhere).
-        if (li.dataset.restDay === '1') {
-          const hasStart = timeInputToHHMM(li.querySelector('.f-start').value) !== null;
-          const hasEnd = timeInputToHHMM(li.querySelector('.f-end').value) !== null;
-          if (hasStart && hasEnd) li.dataset.restDay = '';
-        }
         checkBreakMismatch(li);
         recomputeRowGuardrails(li);
         recomputeMonthlyOtCap();
+      }
+
+      // Wired ONLY to genuine user edits of the Start/End fields below (not the generic
+      // onRowChanged, and not the initial onRowChanged() call at the bottom of this function) —
+      // autoInserted rows start with real prefilled guess times (08:00/17:00), so running this off
+      // the initial render would clear the flag immediately, before the reviewer ever touched
+      // anything. Typing in BOTH a real start and end time is itself the signal this day's timing
+      // is now a confirmed reading, not a placeholder guess:
+      // - restDay (no live checkbox — see dataset.restDay's own comment above): a blank
+      //   auto-inserted weekly-rest-day/public-holiday row (detectAndInsertMissingDays) otherwise
+      //   keeps rowNetHours() returning null forever (short-circuits on dataset.restDay==='1'),
+      //   silently dropping typed times from OT, rest-day-worked pay, AND the public-holiday-worked
+      //   bonus alike.
+      // - autoInserted (set by both detectAndInsertMissingDays' guess rows and resetRowToDefault's
+      //   "Default" button): rowOtHours forces OT to exactly 0 whenever this is '1', regardless of
+      //   the row's actual times — meant to stop an invented 08:00-17:00 guess from being credited
+      //   OT it was never observed to have earned, but it never got cleared afterward, so retyping
+      //   genuinely different times (the reviewer correcting the guess with a real reading) still
+      //   silently floored OT at 0 forever.
+      // Both one-way: once edited, treated as a real reading from here on, even if a field is
+      // cleared again afterwards.
+      function onTimeFieldEdited() {
+        const hasStart = timeInputToHHMM(li.querySelector('.f-start').value) !== null;
+        const hasEnd = timeInputToHHMM(li.querySelector('.f-end').value) !== null;
+        if (hasStart && hasEnd) {
+          if (li.dataset.restDay === '1') li.dataset.restDay = '';
+          if (li.dataset.autoInserted === '1') li.dataset.autoInserted = '';
+        }
+        onRowChanged();
       }
 
       // A manually-added row (see the "+ Add day" button) starts with no date at all — this keeps
@@ -3951,8 +3966,8 @@
         // total stay in sync with a day's hours the moment they're typed, not just after the field
         // loses focus. rowNetHours/timeInputToHHMM already return null for a not-yet-valid partial
         // value, so a mid-typing state just contributes nothing rather than a wrong number.
-        input.addEventListener('input', onRowChanged);
-        input.addEventListener('blur', () => { input.value = normalizeTimeInput(input.value); onRowChanged(); });
+        input.addEventListener('input', onTimeFieldEdited);
+        input.addEventListener('blur', () => { input.value = normalizeTimeInput(input.value); onTimeFieldEdited(); });
       });
       li.querySelector('.f-break').addEventListener('input', onRowChanged);
       const restInitGroup = li.querySelector('.rest-init-group');

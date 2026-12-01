@@ -1646,7 +1646,15 @@ export async function runProcessJob(
                     const orderIndex = nextIdx;
                     const { fi, i } = pageTasks[nextIdx++];
                     active++;
-                    processPage(fi, i, orderIndex).finally(() => {
+                    // .catch() here, not just .finally() — processPage's own try/finally already
+                    // records this page's progress (job.pages[orderIndex]) before any exception can
+                    // escape, so nothing is silently lost, but an uncaught rejection would otherwise
+                    // still propagate past .finally() (which passes rejections through, it doesn't
+                    // swallow them) into a genuine Node unhandledRejection — see
+                    // bankStatementJob.ts's processBankPage for the same gap caught with full repro.
+                    processPage(fi, i, orderIndex).catch(e => {
+                        console.error(`timesheet page ${fi}-${i} failed unexpectedly:`, e);
+                    }).finally(() => {
                         active--;
                         // Also resolves once cancelled and every in-flight page has wound down, even
                         // though nextIdx never reached pageTasks.length — otherwise a cancel mid-run
