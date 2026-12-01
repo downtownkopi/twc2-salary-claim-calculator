@@ -3900,6 +3900,13 @@
       // actually have proof for. The day still counts as standard/normal hours worked (basic
       // salary proration untouched), just never as overtime.
       li.dataset.autoInserted = row.autoInserted ? '1' : '';
+      // A separately-stated OT figure the source document itself gave for this date (lib/xlsx.ts's
+      // ReviewRow.statedOtHours) — read by rowOtHours below to bypass the normal derived
+      // "net hours minus threshold" calc, since the source's own figure may not cleanly reduce to
+      // that generic formula (e.g. a non-standard partial day plus OT). Cleared the same one-way
+      // way as restDay/autoInserted above once the reviewer types in real observed times — see
+      // onTimeFieldEdited.
+      li.dataset.statedOtHours = (row.statedOtHours ?? null) !== null ? String(row.statedOtHours) : '';
       li.dataset.bbox = row.bbox ? JSON.stringify(row.bbox) : '';
       // Not read by collectAllReviewRows (that collector doesn't need page attribution) but needed
       // by collectAllReviewRowsWithSource (the history "Save changes" path) to persist
@@ -3960,7 +3967,11 @@
       //   OT it was never observed to have earned, but it never got cleared afterward, so retyping
       //   genuinely different times (the reviewer correcting the guess with a real reading) still
       //   silently floored OT at 0 forever.
-      // Both one-way: once edited, treated as a real reading from here on, even if a field is
+      // - statedOtHours (a source-stated OT figure synthesized into this row — see its own dataset
+      //   comment above): once the reviewer types in real times they believe are the actual
+      //   observed shift, the normal derived OT calc should apply to THAT reading instead of
+      //   blindly trusting the earlier synthesized figure forever.
+      // All one-way: once edited, treated as a real reading from here on, even if a field is
       // cleared again afterwards.
       function onTimeFieldEdited() {
         const hasStart = timeInputToHHMM(li.querySelector('.f-start').value) !== null;
@@ -3968,6 +3979,7 @@
         if (hasStart && hasEnd) {
           if (li.dataset.restDay === '1') li.dataset.restDay = '';
           if (li.dataset.autoInserted === '1') li.dataset.autoInserted = '';
+          if (li.dataset.statedOtHours) li.dataset.statedOtHours = '';
         }
         onRowChanged();
       }
@@ -4296,6 +4308,13 @@
     // crediting overtime against. Every other row keeps the normal netHours-vs-threshold OT calc.
     /** Computes a row's OT hours — always 0 for an auto-inserted default-shift row, normalHoursForDate-based otherwise. */
     function rowOtHours(li, dateVal, netHours) {
+      // A separately-stated OT figure the source document itself gave (lib/xlsx.ts's
+      // ReviewRow.statedOtHours, synthesized for an hours-only/partial-clock-time day — see
+      // detectAndInsertMissingDays' sibling, buildReviewRows) is trusted directly instead of the
+      // derived calc below, since it may not cleanly reduce to "net hours minus a generic
+      // threshold" (e.g. a non-standard partial day plus OT). Cleared on a genuine edit — see
+      // onTimeFieldEdited — so retyping real times reverts to the normal derived calc.
+      if (li.dataset.statedOtHours) return Number(li.dataset.statedOtHours);
       if (li.dataset.autoInserted === '1') return 0;
       return Math.max(0, netHours - normalHoursForDate(dateVal));
     }
@@ -5664,9 +5683,6 @@
     function detectAndInsertMissingDays() {
       const rows = collectAllReviewRows();
       if (rows.length === 0) return;
-      const start = timeInputToHHMM(document.getElementById('defaultShiftStart').value);
-      const end = timeInputToHHMM(document.getElementById('defaultShiftEnd').value);
-      if (start === null || end === null) return;
 
       const accountedDates = new Set(rows.map(r => r.date));
       const dates = [...accountedDates].sort();
@@ -5760,7 +5776,6 @@
       const restDayOfWeek = getDeclaredRestDayOfWeek();
       const workWeek = getWorkDaysPerWeek();
       const halfDayOfWeek = workWeek === 5.5 ? getHalfDayOfWeek() : null;
-      const standardBreak = getStandardBreakHours();
 
       // A date the scan pipeline already flagged (e.g. reconcile.ts's "dropped_disagreement" —
       // scan attempts saw an entry but couldn't agree on its exact reading) is NOT a genuine gap —
@@ -5836,12 +5851,21 @@
         const isHalfDay = halfDayOfWeek !== null && weekdayIndex(dateStr) === halfDayOfWeek;
         insertReviewRowSorted(targetList, {
           date: dateStr,
-          clockIn: start,
-          clockOut: end,
-          breakHours: standardBreak,
+          // Left blank rather than guessed at 08:00-17:00 — restDay stays false (NOT true: that
+          // would trip appendReviewRow's own override, which force-converts any restDay-tagged date
+          // that isn't the declared rest day/a public holiday back into a guessed workday, exactly
+          // undoing this). A blank clockIn/clockOut already makes rowNetHours return null on its
+          // own (same "not yet a valid worked shift" check any mid-edit/freshly-added row gets), so
+          // this date correctly shows no hours/OT until the reviewer fills in real times — while
+          // still counting toward the month's claimed days (claimedDatesByMonth is purely
+          // weekday-based, doesn't read clockIn/clockOut or the restDay flag at all), same as a
+          // missing public holiday already does.
+          clockIn: null,
+          clockOut: null,
+          breakHours: null,
           restDay: false,
           guessed: false,
-          notes: `❗ Auto-inserted${isHalfDay ? ' (half-day)' : ''} — no timesheet entry found for this expected work day. Verify against the source document.`,
+          notes: `❗ Auto-inserted${isHalfDay ? ' (half-day)' : ''} — no timesheet entry found for this expected work day. Still counted toward this month's claimed days, but no hours/OT assumed — fill in the actual clock times if known, verify against the source document.`,
           source: 'auto-inserted (missing day)',
           autoInserted: true,
         });
@@ -5911,6 +5935,7 @@
             guessed: li.dataset.guessed === '1',
             notes: li.dataset.notes || null,
             source: pageSource || li.dataset.source || 'reviewed',
+            statedOtHours: li.dataset.statedOtHours ? Number(li.dataset.statedOtHours) : null,
             bbox: li.dataset.bbox ? JSON.parse(li.dataset.bbox) : null,
           });
         });

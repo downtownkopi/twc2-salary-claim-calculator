@@ -312,10 +312,34 @@ ${interpretationHint ? `
         If actual clock times ARE visible for that date, report those in times.
 
         When times is populated:
-        - hoursWorked should be null
-        - otHours should be null
+        - hoursWorked should be null (it is the ALTERNATIVE to times, for when there are no clock
+          times at all — never a duplicate total alongside a times reading)
+        - otHours may still be populated if the page ALSO separately and explicitly states an
+          overtime figure for that same date (e.g. a timesheet printing a start/end time pair AND
+          its own distinct "OT" column) — see section 8b below. Do not suppress a genuinely visible,
+          separately-stated OT figure just because clock times exist too.
 
         Do not calculate missing clock times from a total-hours value.
+
+        --------------------------------------------------
+        8b. A SEPARATELY-STATED OT FIGURE ALONGSIDE CLOCK TIMES
+        --------------------------------------------------
+
+        Some pages print a clock-time pair (or even just one clock value, with no matching second
+        value) AND a distinct, separately-labeled overtime figure for the same date — e.g. a "Start"
+        and "OT hrs" column, with no "End" column at all, or a start/end pair plus a separate OT
+        total. This is NOT the same as section 8's hours-only case — there IS a real clock reading,
+        just also a real, separately-visible OT figure alongside it.
+
+        When this happens:
+
+        - times = whatever clock value(s) are genuinely visible (may be a single value if that is
+          genuinely all that is shown — do not fabricate a second value to complete a pair)
+        - otHours = the visible, separately-stated overtime figure
+        - hoursWorked = null (there is no separate "total hours" figure in this case, only OT)
+
+        Never invent an otHours value that is not genuinely, separately visible on the page — this
+        section only applies when the page actually prints one.
 
         --------------------------------------------------
         9. BARE PRESENCE MARKS
@@ -598,13 +622,21 @@ ${interpretationHint ? `
         - the clock times cannot be read reliably
         - the visible notation does not provide a determinable clock time
 
+        times may contain a SINGLE value (not a pair) when that is genuinely all that is shown —
+        e.g. only a start time is printed, with no end time anywhere for that date. Do not fabricate
+        a second value to complete a pair, and do not collapse a genuine single value down to null
+        just because it is unpaired.
+
         hoursWorked should be populated ONLY when:
         - times is null
         - and a genuine total-hours value is visibly shown
 
-        otHours should be populated ONLY when:
-        - an overtime value is explicitly shown
-        - alongside an hours-only record
+        otHours should be populated when:
+        - an overtime value is explicitly, separately shown for that date
+        - regardless of whether times (full pair, single value) or hoursWorked is ALSO populated for
+          that same date — see section 8b above for the times+otHours case. Never populate otHours
+          alongside BOTH times and hoursWorked at once (hoursWorked is only ever used when times is
+          null in the first place).
 
         noBreak:
         - true only when explicitly stated for that date

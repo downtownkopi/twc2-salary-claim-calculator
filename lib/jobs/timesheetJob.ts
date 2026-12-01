@@ -204,11 +204,13 @@ export async function runProcessJob(
     const unclearMarkDefaults: { date: string; note: string }[] = [];
     const DEFAULT_SHIFT_CLOCK_IN = 800;
     const DEFAULT_SHIFT_CLOCK_OUT = 1700;
-    // Days where the source page recorded only a total hours-worked(+OT) figure, no clock times
-    // (lib/ocr.ts's PageDataModel "hours_total") — fillTimesheet's N/O columns need actual clock
-    // times, so these can't be written to the spreadsheet yet. Kept here purely so the raw scan
-    // output / side-by-side review UI can show what was extracted, instead of silently vanishing.
-    const hoursEntries: { date: Date; hoursWorked: number; otHours: number | null; source: string; guessed: boolean }[] = [];
+    // Days where the source page recorded a total hours-worked(+OT) figure with no FULL clock-time
+    // pair — either lib/ocr.ts's PageDataModel "hours_total" (no clock times at all), or a partial
+    // clock reading (e.g. a start time with no end time) alongside a separately-stated OT figure.
+    // lib/xlsx.ts's buildReviewRows synthesizes a normal editable clockIn/clockOut row from these
+    // (anchored on whichever clockIn is actually known, or DEFAULT_SHIFT_CLOCK_IN otherwise) rather
+    // than leaving them stuck as a read-only "please enter manually" warning.
+    const hoursEntries: { date: Date; clockIn: number | null; hoursWorked: number | null; otHours: number | null; source: string; guessed: boolean }[] = [];
     const warnings: FillWarning[] = [];
     // The model every timesheet-scanning call (page-context reads, scan attempts, date
     // verification) uses — now just PRIMARY_VISION_MODEL directly, same as IPA/bank-statement
@@ -293,6 +295,7 @@ export async function runProcessJob(
                 .map(h => ({
                     date: toLocalDateString(h.date),
                     type: "hours_worked" as const,
+                    clockIn: h.clockIn,
                     hoursWorked: h.hoursWorked,
                     otHours: h.otHours,
                     guessed: h.guessed,
@@ -602,6 +605,7 @@ export async function runProcessJob(
             if ((!entry.times || entry.times.length === 0) && entry.hoursWorked !== null) {
                 hoursEntries.push({
                     date: new Date(entryYear, entry.month - 1, entry.day),
+                    clockIn: null,
                     hoursWorked: entry.hoursWorked,
                     otHours: entry.otHours,
                     source,
@@ -609,7 +613,7 @@ export async function runProcessJob(
                 });
                 warnings.push({
                     source,
-                    reason: `day=${entry.day} month=${entry.month}: only a total-hours figure was found (${entry.hoursWorked}h${entry.otHours ? ` + ${entry.otHours}h OT` : ""}), no clock in/out times — NOT written to the spreadsheet (needs clock times), please enter this day manually`,
+                    reason: `day=${entry.day} month=${entry.month}: only a total-hours figure was found (${entry.hoursWorked}h${entry.otHours ? ` + ${entry.otHours}h OT` : ""}), no clock in/out times — synthesized a placeholder Start/End on the review row from this total, please verify against the source PDF`,
                     category: "flagged_review",
                     date: entryDate,
                 });
@@ -641,6 +645,30 @@ export async function runProcessJob(
                 continue;
             }
             if (entry.times.length % 2 !== 0) {
+                // A lone (unpaired) clock value usually means a genuinely unreadable/ambiguous
+                // reading — skipped as before. But when it's accompanied by a separately-stated OT
+                // figure (e.g. a timesheet printing a start time plus its own OT-hours column, no
+                // end time), that's real signal worth keeping rather than discarding outright —
+                // routed the same way as an hours-only day, just with the known clockIn carried
+                // through too (see lib/xlsx.ts's buildReviewRows, which synthesizes clockOut from
+                // whichever of clockIn/hoursWorked/otHours it actually has).
+                if (entry.otHours !== null) {
+                    hoursEntries.push({
+                        date: new Date(entryYear, entry.month - 1, entry.day),
+                        clockIn: entry.times[0],
+                        hoursWorked: entry.hoursWorked,
+                        otHours: entry.otHours,
+                        source,
+                        guessed: true,
+                    });
+                    warnings.push({
+                        source,
+                        reason: `day=${entry.day} month=${entry.month}: a clock-in time (${entry.times[0]}) and a separately-stated OT figure (${entry.otHours}h) were found, but no matching clock-out — synthesized a placeholder End time on the review row, please verify against the source PDF`,
+                        category: "flagged_review",
+                        date: entryDate,
+                    });
+                    continue;
+                }
                 warnings.push({
                     source,
                     reason: `day=${entry.day} month=${entry.month}: odd number of time values (${entry.times.join(", ")}) — cannot pair into clock-in/out shifts, skipped, please verify against the original page`,
@@ -670,6 +698,13 @@ export async function runProcessJob(
                     // multi-shift day's collapsed row, which uses the observed gap-as-break
                     // instead) — harmless to carry through unconditionally either way.
                     breakHours: entry.breakHours,
+                    // A separately-stated OT figure riding alongside a full clock-time reading
+                    // (e.g. a timesheet printing both a start/end pair AND its own OT-hours column)
+                    // — previously discarded entirely here even when reconcile.ts's otHoursVotes
+                    // confirmed every attempt agreed on it. Only meaningful for a single-shift day,
+                    // same as breakHours above — a multi-shift day's collapsed row has no single
+                    // entry's otHours to attribute the whole day's OT to.
+                    statedOtHours: entry.otHours,
                     bbox: entry.bbox,
                 });
             }
@@ -1501,12 +1536,12 @@ export async function runProcessJob(
                     const entryDate = `${pageYear}-${String(entry.month).padStart(2, "0")}-${String(entry.day).padStart(2, "0")}`;
                     if ((!entry.times || entry.times.length === 0) && entry.hoursWorked !== null) {
                         // hours_total data model: no clock times exist for this date, only a total
-                        // hours(+OT) figure — can't feed fillTimesheet's clock-time columns, so this
-                        // is captured for the review UI/JSON but explicitly flagged as not written to
-                        // the spreadsheet, rather than either fabricating clock times or silently
-                        // dropping genuinely-read data.
+                        // hours(+OT) figure. lib/xlsx.ts's buildReviewRows synthesizes a normal
+                        // editable clockIn/clockOut row from this instead of leaving it stuck as a
+                        // read-only warning — see the main loop's identical branch above.
                         hoursEntries.push({
                             date: new Date(pageYear, entry.month - 1, entry.day),
+                            clockIn: null,
                             hoursWorked: entry.hoursWorked,
                             otHours: entry.otHours,
                             source,
@@ -1514,7 +1549,7 @@ export async function runProcessJob(
                         });
                         warnings.push({
                             source,
-                            reason: `day=${entry.day} month=${entry.month}: only a total-hours figure was found (${entry.hoursWorked}h${entry.otHours ? ` + ${entry.otHours}h OT` : ""}), no clock in/out times — NOT written to the spreadsheet (needs clock times), please enter this day manually`,
+                            reason: `day=${entry.day} month=${entry.month}: only a total-hours figure was found (${entry.hoursWorked}h${entry.otHours ? ` + ${entry.otHours}h OT` : ""}), no clock in/out times — synthesized a placeholder Start/End on the review row from this total, please verify against the source PDF`,
                             category: "flagged_review",
                             date: entryDate,
                         });
@@ -1554,6 +1589,26 @@ export async function runProcessJob(
                         continue;
                     }
                     if (entry.times.length % 2 !== 0) {
+                        // See the main loop's identical branch above — a lone clock value with a
+                        // separately-stated OT figure is kept (synthesized into a review row by
+                        // lib/xlsx.ts's buildReviewRows) rather than dropped.
+                        if (entry.otHours !== null) {
+                            hoursEntries.push({
+                                date: new Date(pageYear, entry.month - 1, entry.day),
+                                clockIn: entry.times[0],
+                                hoursWorked: entry.hoursWorked,
+                                otHours: entry.otHours,
+                                source,
+                                guessed: true,
+                            });
+                            warnings.push({
+                                source,
+                                reason: `day=${entry.day} month=${entry.month}: a clock-in time (${entry.times[0]}) and a separately-stated OT figure (${entry.otHours}h) were found, but no matching clock-out — synthesized a placeholder End time on the review row, please verify against the source PDF`,
+                                category: "flagged_review",
+                                date: entryDate,
+                            });
+                            continue;
+                        }
                         warnings.push({
                             source,
                             reason: `day=${entry.day} month=${entry.month}: odd number of time values (${entry.times.join(", ")}) — cannot pair into clock-in/out shifts, skipped, please verify against the original page`,
@@ -1587,6 +1642,7 @@ export async function runProcessJob(
                             guessed: entry.guessed === true,
                             noBreak: entry.noBreak === true,
                             breakHours: entry.breakHours,
+                            statedOtHours: entry.otHours,
                             bbox: entry.bbox,
                         });
                     }
@@ -1727,7 +1783,7 @@ export async function runProcessJob(
     // One row per calendar date (multi-shift days already collapsed into a single span+break) —
     // this is the editable seed for the human-review step in the browser. Nothing gets written to
     // the spreadsheet until the reviewer submits their (possibly corrected) rows to /api/generate.
-    const reviewRows = buildReviewRows(timeEntries, restDays, standardBreakHours);
+    const reviewRows = buildReviewRows(timeEntries, restDays, standardBreakHours, hoursEntries);
 
     // buildReviewRows computes its own `notes` per row (implausible/noBreak/multi-shift) with no
     // way to know a single-shift row's 08:00-17:00 was fabricated rather than scanned — reattach

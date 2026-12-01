@@ -16,12 +16,45 @@ export type TimeEntry = {
     // break as usual. Distinct from a multi-shift day's gap-as-break (computeSpanAndBreak below) —
     // that's an OBSERVED gap between two real shifts; this is a figure the document states outright.
     breakHours: number | null;
+    // A separately-stated OT figure for this exact date (e.g. a timesheet printing a clock-time
+    // pair AND its own OT-hours column) — distinct from OT normally DERIVED downstream from
+    // clockIn/clockOut vs the normal-hours threshold (public/index.html's rowOtHours). When set,
+    // the review UI trusts this figure directly instead of that derived calc, since the source may
+    // state an OT figure that doesn't cleanly reduce to "net hours minus a generic threshold" (e.g.
+    // a non-standard partial day plus OT). Optional (not every TimeEntry-producing path has an OT
+    // concept at all — e.g. the worker-roster path) rather than every call site needing to pass
+    // `null` explicitly. Only meaningful on a single-shift day (see buildReviewRows'
+    // ReviewRow.statedOtHours comment) — ignored for a multi-shift collapse.
+    statedOtHours?: number | null;
     // Where on the page image this entry was read from, as fractions (0-1) of the image's
     // width/height — lets the review UI draw a highlight box over the source image on hover. null
     // if the scan didn't return a usable box (or this entry didn't come from a bbox-aware path,
     // e.g. the worker-roster branch).
     bbox: { x: number; y: number; w: number; h: number } | null;
 };
+
+// A day where the source stated a total hours-worked(+OT) figure instead of (or alongside a
+// partial) clock-time reading — lib/jobs/timesheetJob.ts's hoursEntries array, fed into
+// buildReviewRows below so these synthesize a normal editable row instead of staying a dead-end,
+// read-only warning. clockIn is the one genuinely-observed clock value when there is one (e.g. a
+// start time with a separately-stated OT figure but no end time) — null when there's truly no
+// clock reading at all (the classic "hours_total" data model, lib/ocr/pageScan.ts).
+export type HoursEntry = {
+    date: Date;
+    clockIn: number | null;
+    hoursWorked: number | null;
+    otHours: number | null;
+    source: string;
+    guessed: boolean;
+};
+
+// Shared anchor for every "day was purposefully accounted for on the source, but no genuine clock
+// time could be determined at all" fallback across this codebase — the "unclear mark" default
+// (lib/jobs/timesheetJob.ts), and buildReviewRows' own hoursEntries synthesis below when no real
+// clockIn is known either. A single named export here (rather than a hardcoded 800/1700 repeated
+// at each call site) keeps every one of those fallbacks consistent if this convention ever changes.
+export const DEFAULT_SHIFT_CLOCK_IN = 800;
+export const DEFAULT_SHIFT_CLOCK_OUT = 1700;
 
 // Every warning is tagged with a category so the UI can group a long, otherwise-flat list into
 // something scannable, and a date (YYYY-MM-DD) when it's about one specific day, so a generic
@@ -83,6 +116,13 @@ export type ReviewRow = {
     guessed: boolean; // true if any underlying shift was a model guess or an implausible reading — surfaced as a "please double-check" hint, not enforced
     notes: string | null;
     source: string;
+    // A separately-stated OT figure the source document itself gave for this date, carried through
+    // from TimeEntry.statedOtHours (single-shift day) or synthesized directly from a HoursEntry
+    // (hours-only/partial-clock day) — see buildReviewRows below. null when nothing of the kind was
+    // stated, which lets the review UI (public/index.html's rowOtHours) fall back to its normal
+    // derived "net hours minus threshold" OT calc as usual. Takes priority over that derived calc
+    // when set, since the source's own figure may not cleanly reduce to that generic formula.
+    statedOtHours: number | null;
     // Same best-effort hover-highlight box as TimeEntry.bbox — for a multi-shift day, the first
     // (chronologically earliest) shift's box, since the whole span collapses into one row anyway.
     bbox: { x: number; y: number; w: number; h: number } | null;
@@ -104,6 +144,19 @@ function toMinutes(hhmm: number): number {
 }
 
 /**
+ * Converts minutes-since-midnight back to a bare HHMM clock time, wrapping past 2400 (e.g. a
+ * synthesized shift starting at 2000 and running 10 hours ends at 0600, not "3000").
+ *
+ * @param minutes - Minutes since midnight (may exceed 24h worth, e.g. from adding a long duration).
+ * @returns The bare HHMM clock time, 0-2359 (2400 itself is preserved as the documented
+ * exactly-midnight sentinel rather than wrapped to 0000 — see lib/reconcile.ts's isPlausibleTime).
+ */
+function minutesToHHMM(minutes: number): number {
+    const wrapped = minutes === 24 * 60 ? minutes : ((minutes % (24 * 60)) + 24 * 60) % (24 * 60);
+    return Math.trunc(wrapped / 60) * 100 + (wrapped % 60);
+}
+
+/**
  * Computes a single shift's duration in hours, handling an overnight wrap (clock-out earlier than
  * clock-in means the shift crossed midnight).
  *
@@ -117,7 +170,7 @@ function shiftHours(clockIn: number, clockOut: number): number {
     return minutes / 60;
 }
 
-type Shift = { clockIn: number; clockOut: number; source: string; guessed: boolean; implausible?: boolean; noBreak: boolean; breakHours: number | null; bbox: ReviewRow["bbox"] };
+type Shift = { clockIn: number; clockOut: number; source: string; guessed: boolean; implausible?: boolean; noBreak: boolean; breakHours: number | null; statedOtHours: number | null; bbox: ReviewRow["bbox"] };
 
 // A day with 2+ distinct shifts (e.g. a morning block and an evening block) collapses to one
 // row: full span = first clock-in to last clock-out, and the gap(s) between shifts become the
@@ -180,9 +233,13 @@ const FALLBACK_BREAK_HOURS = 1;
  * @param restDays - The raw scanned rest days.
  * @param standardBreakHours - The caseworker's declared standard break, used as the assumed break
  * for a single (non-multi-shift) day where nothing about the break was actually observed.
+ * @param hoursEntries - Days where the source stated a total hours-worked(+OT) figure instead of
+ * (or alongside a partial) clock-time reading — synthesized into a normal editable row (anchored on
+ * whichever clockIn is actually known, DEFAULT_SHIFT_CLOCK_IN otherwise) for any date not already
+ * covered by a real TimeEntry/RestDay, rather than staying a dead-end, read-only warning.
  * @returns One `ReviewRow` per calendar date, sorted by date.
  */
-export function buildReviewRows(entries: TimeEntry[], restDays: RestDay[], standardBreakHours: number = FALLBACK_BREAK_HOURS): ReviewRow[] {
+export function buildReviewRows(entries: TimeEntry[], restDays: RestDay[], standardBreakHours: number = FALLBACK_BREAK_HOURS, hoursEntries: HoursEntry[] = []): ReviewRow[] {
     type Cell = { date: Date; shifts: Shift[]; source: string };
     const byDate = new Map<string, Cell>();
 
@@ -191,7 +248,7 @@ export function buildReviewRows(entries: TimeEntry[], restDays: RestDay[], stand
         const cell = byDate.get(key) ?? { date: entry.date, shifts: [], source: entry.source };
         const isDuplicate = cell.shifts.some(s => s.clockIn === entry.clockIn && s.clockOut === entry.clockOut);
         if (!isDuplicate) {
-            cell.shifts.push({ clockIn: entry.clockIn, clockOut: entry.clockOut, source: entry.source, guessed: entry.guessed, noBreak: entry.noBreak, breakHours: entry.breakHours, bbox: entry.bbox });
+            cell.shifts.push({ clockIn: entry.clockIn, clockOut: entry.clockOut, source: entry.source, guessed: entry.guessed, noBreak: entry.noBreak, breakHours: entry.breakHours, statedOtHours: entry.statedOtHours ?? null, bbox: entry.bbox });
         }
         byDate.set(key, cell);
     }
@@ -227,6 +284,7 @@ export function buildReviewRows(entries: TimeEntry[], restDays: RestDay[], stand
                         ? "no break/lunch indicated on source — break set to 0h, please verify"
                         : null,
                 source: sourceList,
+                statedOtHours: shifts[0].statedOtHours,
                 bbox: shifts[0].bbox,
             });
         } else {
@@ -242,6 +300,11 @@ export function buildReviewRows(entries: TimeEntry[], restDays: RestDay[], stand
                 guessed: true, // a multi-shift collapse always needs a human glance, even when internally consistent
                 notes: `${shifts.length} shifts originally scanned (${sorted.map(s => `${s.clockIn}-${s.clockOut}`).join(", ")}) collapsed into one span — please verify`,
                 source: sourceList,
+                // A multi-shift day's collapsed row has no single shift's OT figure to attribute
+                // the whole day's OT to (same reasoning breakHours' own fallback above doesn't try
+                // to merge observed figures across shifts either) — falls back to the review UI's
+                // normal derived OT calc, same as any day with nothing stated.
+                statedOtHours: null,
                 // The earliest shift's box — the whole span collapses into one row anyway, so this
                 // just points the reviewer at roughly the right area rather than a precise span.
                 bbox: sorted[0].bbox,
@@ -255,11 +318,54 @@ export function buildReviewRows(entries: TimeEntry[], restDays: RestDay[], stand
             clockIn: null,
             clockOut: null,
             breakHours: null,
+            statedOtHours: null,
             restDay: true,
             guessed: false,
             notes: r.notes,
             source: r.source,
             bbox: r.bbox,
+        });
+    }
+
+    // Synthesizes a normal editable row for a day the source stated a total hours-worked(+OT)
+    // figure for, instead of (or alongside a partial) clock-time reading — see HoursEntry's own
+    // comment. clockIn/clockOut are a REPRESENTATION, not the literal ground truth: what the review
+    // UI/pay calc actually need is net hours worked and OT, both already fully known from
+    // hoursWorked/otHours directly, so this just picks a start time (whichever is genuinely known,
+    // or the shared DEFAULT_SHIFT_CLOCK_IN anchor otherwise) and derives an end time that
+    // reproduces the stated total — exactly reusing the existing clockIn/clockOut editing/OT-calc
+    // pipeline instead of needing a new one. Skipped for a date a real TimeEntry/RestDay already
+    // covers (never overrides genuinely scanned data), and for a date an earlier HoursEntry in this
+    // same array already synthesized (first one wins — duplicates would only arise from more than
+    // one source page claiming the same date, same "don't double-count" reasoning as the TimeEntry
+    // dedup above).
+    const coveredDates = new Set([...byDate.keys(), ...restDays.map(r => `${r.year}-${String(r.month).padStart(2, "0")}-${String(r.day).padStart(2, "0")}`)]);
+    for (const h of hoursEntries) {
+        const key = toLocalDateString(h.date);
+        if (coveredDates.has(key)) continue;
+        coveredDates.add(key);
+        const clockIn = h.clockIn ?? DEFAULT_SHIFT_CLOCK_IN;
+        // hoursWorked known: the stated total (+ OT, + the assumed break, since the stated total is
+        // worked time, not elapsed span) fully determines an end time. hoursWorked unknown (only a
+        // clockIn + a separate OT figure were found, e.g. the partial-clock-time case) — nothing to
+        // derive a span from, so clockOut stays null (an honest gap for the reviewer to fill in,
+        // same as any other missing clock-out) rather than guessing one.
+        const clockOut = h.hoursWorked !== null
+            ? minutesToHHMM(toMinutes(clockIn) + Math.round((h.hoursWorked + (h.otHours ?? 0) + standardBreakHours) * 60))
+            : null;
+        rows.push({
+            date: key,
+            clockIn,
+            clockOut,
+            breakHours: standardBreakHours,
+            restDay: false,
+            guessed: true,
+            notes: h.hoursWorked !== null
+                ? `source stated ${h.hoursWorked}h worked${h.otHours ? ` + ${h.otHours}h OT` : ""} directly, no${h.clockIn !== null ? " end" : ""} clock time${h.clockIn !== null ? "" : "s"} — Start/End below are a synthesized placeholder reflecting that total, please correct if the actual times are known`
+                : `source stated a clock-in time and ${h.otHours}h OT directly, but no clock-out — please fill in the actual end time`,
+            source: h.source,
+            statedOtHours: h.otHours,
+            bbox: null,
         });
     }
 

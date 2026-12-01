@@ -308,6 +308,13 @@ export function reconcileAttempts(
         // same figure — one attempt missing/misreading it just falls back to null (the caseworker's
         // declared standard break applies downstream), same reasoning as noBreakVotes above.
         const breakHoursVotes: (number | null)[] = [];
+        // Parallel to timesVotes (same index) — a SEPARATELY stated overtime figure riding along
+        // with a clock-time reading (e.g. a timesheet that prints a start/end pair AND its own
+        // "OT: 2h" column) — previously read by nothing in this branch at all, silently discarded
+        // even when every attempt agreed on it. Same unanimity bar as breakHoursVotes below: one
+        // attempt missing it (null) or reporting a different figure than the others falls back to
+        // null rather than a single attempt's figure winning by default.
+        const otHoursVotes: (number | null)[] = [];
         let attemptsThatMentionedDay = 0;
         let implausibleCount = 0;
         const implausibleValues: number[] = [];
@@ -378,6 +385,7 @@ export function reconcileAttempts(
                 timesBboxVotes.push(rowForDay.bbox);
                 noBreakVotes.push(rowForDay.noBreak === true);
                 breakHoursVotes.push(rowForDay.breakHours);
+                otHoursVotes.push(rowForDay.otHours);
             } else if (rowForDay.rest_day === true) {
                 attemptsThatMentionedDay++;
                 restVotes++;
@@ -489,7 +497,12 @@ export function reconcileAttempts(
             // reading a different number than the others falls back to null (standard break applies
             // downstream) rather than a single attempt's figure winning by default.
             const outputBreakHours = breakHoursVotes.length > 0 && breakHoursVotes.every(v => v !== null && v === breakHoursVotes[0]) ? breakHoursVotes[0] : null;
-            entries.push({ day, month, year: resolvedYear, times: outputTimes, hoursWorked: null, otHours: null, noBreak: outputNoBreak, breakHours: outputBreakHours, guessed: false, rest_day: false, notes: null, bbox: timesBboxVotes.find(Boolean) ?? null });
+            // Same unanimity bar as outputBreakHours above — a separately-stated OT figure is only
+            // trusted when every attempt that agreed on the clock times ALSO reported the exact same
+            // otHours value, and that value is itself a plausible hours figure (same isPlausibleHours
+            // check the hours-only branch already applies to its own otHours).
+            const outputOtHours = otHoursVotes.length > 0 && otHoursVotes.every(v => v !== null && v === otHoursVotes[0]) && isPlausibleHours(otHoursVotes[0]!, true) ? otHoursVotes[0] : null;
+            entries.push({ day, month, year: resolvedYear, times: outputTimes, hoursWorked: null, otHours: outputOtHours, noBreak: outputNoBreak, breakHours: outputBreakHours, guessed: false, rest_day: false, notes: null, bbox: timesBboxVotes.find(Boolean) ?? null });
         } else if (unanimous && allAgreeOnRest) {
             // Attempts don't have to agree on the exact wording (one might transcribe "MC", another
             // "M/C") to still unanimously agree it's a leave-type rest day — take whichever non-null

@@ -94,6 +94,36 @@ describe("reconcileAttempts", () => {
         expect(entries[0]).toMatchObject({ rest_day: true, notes: "MC" });
     });
 
+    it("carries a separately-stated OT figure through when every attempt agrees on it alongside times", () => {
+        const attempts = [
+            [times(1, 6, [800, 1700], { otHours: 2 })],
+            [times(1, 6, [800, 1700], { otHours: 2 })],
+            [times(1, 6, [800, 1700], { otHours: 2 })],
+        ];
+        const { entries } = reconcileAttempts(attempts, "test");
+        expect(entries[0]).toMatchObject({ times: [800, 1700], otHours: 2 });
+    });
+
+    it("falls back to null otHours when attempts agree on times but disagree on the OT figure", () => {
+        const attempts = [
+            [times(1, 6, [800, 1700], { otHours: 2 })],
+            [times(1, 6, [800, 1700], { otHours: 3 })],
+            [times(1, 6, [800, 1700], { otHours: 2 })],
+        ];
+        const { entries } = reconcileAttempts(attempts, "test");
+        expect(entries[0]).toMatchObject({ times: [800, 1700], otHours: null });
+    });
+
+    it("falls back to null otHours when one attempt agreeing on times didn't report an OT figure at all", () => {
+        const attempts = [
+            [times(1, 6, [800, 1700], { otHours: 2 })],
+            [times(1, 6, [800, 1700], { otHours: 2 })],
+            [times(1, 6, [800, 1700])], // otHours null here
+        ];
+        const { entries } = reconcileAttempts(attempts, "test");
+        expect(entries[0]).toMatchObject({ times: [800, 1700], otHours: null });
+    });
+
     it("agrees on an hours-only reading", () => {
         const attempts = [[hours(1, 6, 8, 2)], [hours(1, 6, 8, 2)], [hours(1, 6, 8, 2)]];
         const { entries } = reconcileAttempts(attempts, "test");

@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { buildReviewRows, type RestDay, type TimeEntry } from "../lib/xlsx";
+import { buildReviewRows, DEFAULT_SHIFT_CLOCK_IN, type HoursEntry, type RestDay, type TimeEntry } from "../lib/xlsx";
 
 function entry(date: string, clockIn: number, clockOut: number, overrides: Partial<TimeEntry> = {}): TimeEntry {
     return { date: new Date(date), clockIn, clockOut, source: "test.pdf p1", guessed: false, noBreak: false, breakHours: null, bbox: null, ...overrides };
+}
+
+function hoursEntry(date: string, overrides: Partial<HoursEntry> = {}): HoursEntry {
+    return { date: new Date(date), clockIn: null, hoursWorked: null, otHours: null, source: "test.pdf p1", guessed: true, ...overrides };
 }
 
 describe("buildReviewRows", () => {
@@ -85,5 +89,60 @@ describe("buildReviewRows", () => {
     it("marks a single-shift row guessed when the model flagged that shift as a guess", () => {
         const rows = buildReviewRows([entry("2025-06-01", 800, 1700, { guessed: true })], []);
         expect(rows[0].guessed).toBe(true);
+    });
+
+    it("carries a times-based row's separately-stated OT figure through as statedOtHours", () => {
+        const rows = buildReviewRows([entry("2025-06-01", 800, 1700, { statedOtHours: 2 })], []);
+        expect(rows[0]).toMatchObject({ clockIn: 800, clockOut: 1700, statedOtHours: 2 });
+    });
+
+    it("defaults statedOtHours to null when nothing was separately stated", () => {
+        const rows = buildReviewRows([entry("2025-06-01", 800, 1700)], []);
+        expect(rows[0].statedOtHours).toBeNull();
+    });
+
+    describe("hoursEntries (hours-only / partial-clock-time days)", () => {
+        it("synthesizes a full clockIn/clockOut pair from an hours-only entry (no clock times at all)", () => {
+            const rows = buildReviewRows([], [], 1, [hoursEntry("2025-06-01", { hoursWorked: 8, otHours: 2 })]);
+            expect(rows).toHaveLength(1);
+            // 8h worked + 2h OT + 1h break = 11h span from the default 08:00 anchor => 19:00
+            expect(rows[0]).toMatchObject({
+                date: "2025-06-01",
+                clockIn: DEFAULT_SHIFT_CLOCK_IN,
+                clockOut: 1900,
+                breakHours: 1,
+                restDay: false,
+                guessed: true,
+                statedOtHours: 2,
+            });
+        });
+
+        it("anchors on a known clockIn instead of the default when one was actually read", () => {
+            const rows = buildReviewRows([], [], 1, [hoursEntry("2025-06-01", { clockIn: 900, hoursWorked: 8, otHours: null })]);
+            expect(rows[0]).toMatchObject({ clockIn: 900, clockOut: 1800, statedOtHours: null });
+        });
+
+        it("leaves clockOut null when only a clockIn + otHours are known, no total-hours figure", () => {
+            const rows = buildReviewRows([], [], 1, [hoursEntry("2025-06-01", { clockIn: 800, otHours: 2 })]);
+            expect(rows[0]).toMatchObject({ clockIn: 800, clockOut: null, statedOtHours: 2 });
+        });
+
+        it("does not synthesize a row for a date already covered by a real TimeEntry", () => {
+            const rows = buildReviewRows(
+                [entry("2025-06-01", 800, 1700)],
+                [],
+                1,
+                [hoursEntry("2025-06-01", { hoursWorked: 8 })]
+            );
+            expect(rows).toHaveLength(1);
+            expect(rows[0]).toMatchObject({ clockIn: 800, clockOut: 1700 });
+        });
+
+        it("does not synthesize a row for a date already covered by a RestDay", () => {
+            const restDays: RestDay[] = [{ year: 2025, month: 6, day: 1, source: "t", notes: null, bbox: null }];
+            const rows = buildReviewRows([], restDays, 1, [hoursEntry("2025-06-01", { hoursWorked: 8 })]);
+            expect(rows).toHaveLength(1);
+            expect(rows[0].restDay).toBe(true);
+        });
     });
 });
