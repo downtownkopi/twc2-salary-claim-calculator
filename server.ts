@@ -218,6 +218,20 @@ function parseTitlePrefix(req: express.Request): string | undefined {
     return typeof req.body?.titlePrefix === "string" && req.body.titlePrefix.trim() ? req.body.titlePrefix.trim() : undefined;
 }
 
+// The caseworker's declared claim period (public/index.html's contractStartDate/contractEndDate
+// fields) — every one of the 5 scan types' own POST routes already sends these alongside claimId/
+// titlePrefix (same sharing pattern), so whichever route's ensureClaim call happens to create the
+// claims row first can persist them too — otherwise the declared period is lost the moment the
+// page reloads, even though it drove this exact scan's own claim-period filtering. A malformed or
+// absent value is "not declared" (undefined), not an error — the claim period is optional.
+function parseClaimPeriod(req: express.Request): { claimStartDate?: string; claimEndDate?: string } {
+    const isYmd = (v: unknown): v is string => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v);
+    return {
+        claimStartDate: isYmd(req.body?.claimStartDate) ? req.body.claimStartDate : undefined,
+        claimEndDate: isYmd(req.body?.claimEndDate) ? req.body.claimEndDate : undefined,
+    };
+}
+
 app.post(
     "/api/process",
     upload.fields([
@@ -295,14 +309,10 @@ app.post(
         // interpretationHint param comment.
         const interpretationHint = typeof req.body.interpretationHint === "string" && req.body.interpretationHint.trim() ? req.body.interpretationHint.trim() : undefined;
 
-        // The caseworker's declared claim period (public/index.html's contractStartDate/
-        // contractEndDate fields) — see runProcessJob's claimStartDate/claimEndDate param comments
-        // for why this must reach the server rather than being enforced client-side only. A malformed
-        // or absent value is treated as "not declared" (undefined), not an error — the claim period
-        // is optional, and runProcessJob only filters on the side(s) actually declared.
-        const isYmd = (v: unknown): v is string => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v);
-        const claimStartDate = isYmd(req.body.claimStartDate) ? req.body.claimStartDate : undefined;
-        const claimEndDate = isYmd(req.body.claimEndDate) ? req.body.claimEndDate : undefined;
+        // See runProcessJob's claimStartDate/claimEndDate param comments for why this must reach
+        // the server rather than being enforced client-side only (and parseClaimPeriod's own
+        // comment for why it's also persisted via ensureClaim below, not just used for filtering).
+        const { claimStartDate, claimEndDate } = parseClaimPeriod(req);
 
         // A real scan (many pages, sequential) can run 15-20+ minutes — long enough that holding this
         // HTTP request open the whole time is fragile (proxies/networks can drop a connection that
@@ -315,8 +325,9 @@ app.post(
         const controller = new AbortController();
         const authedUser = getAuthedUser(req);
         // The "Reading notes for this scan" text, if any, becomes the claim's initial case note —
-        // see ensureClaim's own comment on why.
-        ensureClaim(claimId, authedUser.id, authedUser.fullname, authedUser.email, interpretationHint, parseTitlePrefix(req));
+        // see ensureClaim's own comment on why. claimStartDate/claimEndDate persist here too (same
+        // comment) so they survive a reopen/reload, not just this one scan's own filtering pass.
+        ensureClaim(claimId, authedUser.id, authedUser.fullname, authedUser.email, interpretationHint, parseTitlePrefix(req), claimStartDate, claimEndDate);
         processJobs.set(jobId, {
             status: "running",
             pages: [],
@@ -431,7 +442,11 @@ app.post(
         const jobId = randomUUID();
         const claimId = resolveClaimId(req);
         const authedUser = getAuthedUser(req);
-        ensureClaim(claimId, authedUser.id, authedUser.fullname, authedUser.email, undefined, parseTitlePrefix(req));
+        // See parseClaimPeriod's own comment — every one of the 5 scan types' routes persists
+        // the declared claim period, not just the main timesheet route, so it survives a reload
+        // regardless of which scan type happens to create the claims row first.
+        const { claimStartDate, claimEndDate } = parseClaimPeriod(req);
+        ensureClaim(claimId, authedUser.id, authedUser.fullname, authedUser.email, undefined, parseTitlePrefix(req), claimStartDate, claimEndDate);
         bankJobs.set(jobId, { status: "running", pages: [], result: null, error: null, userId: authedUser.id, userFullname: authedUser.fullname, userEmail: authedUser.email });
         acquireJobSlot()
             .then(() => runBankStatementJob(jobId, claimId, undefined, files, rotations, excludedPages, interpretationHint))
@@ -504,7 +519,11 @@ app.post(
         const jobId = randomUUID();
         const claimId = resolveClaimId(req);
         const authedUser = getAuthedUser(req);
-        ensureClaim(claimId, authedUser.id, authedUser.fullname, authedUser.email, undefined, parseTitlePrefix(req));
+        // See parseClaimPeriod's own comment — every one of the 5 scan types' routes persists
+        // the declared claim period, not just the main timesheet route, so it survives a reload
+        // regardless of which scan type happens to create the claims row first.
+        const { claimStartDate, claimEndDate } = parseClaimPeriod(req);
+        ensureClaim(claimId, authedUser.id, authedUser.fullname, authedUser.email, undefined, parseTitlePrefix(req), claimStartDate, claimEndDate);
         medicalJobs.set(jobId, { status: "running", pages: [], result: null, error: null, userId: authedUser.id, userFullname: authedUser.fullname, userEmail: authedUser.email });
         acquireJobSlot()
             .then(() => runMedicalBillsJob(jobId, claimId, undefined, files, rotations, excludedPages, interpretationHint))
@@ -570,7 +589,11 @@ app.post(
         const jobId = randomUUID();
         const claimId = resolveClaimId(req);
         const authedUser = getAuthedUser(req);
-        ensureClaim(claimId, authedUser.id, authedUser.fullname, authedUser.email, undefined, parseTitlePrefix(req));
+        // See parseClaimPeriod's own comment — every one of the 5 scan types' routes persists
+        // the declared claim period, not just the main timesheet route, so it survives a reload
+        // regardless of which scan type happens to create the claims row first.
+        const { claimStartDate, claimEndDate } = parseClaimPeriod(req);
+        ensureClaim(claimId, authedUser.id, authedUser.fullname, authedUser.email, undefined, parseTitlePrefix(req), claimStartDate, claimEndDate);
         medicalCertJobs.set(jobId, { status: "running", pages: [], result: null, error: null, userId: authedUser.id, userFullname: authedUser.fullname, userEmail: authedUser.email });
         acquireJobSlot()
             .then(() => runMedicalCertificateJob(jobId, claimId, undefined, files, rotations, excludedPages, interpretationHint))
@@ -636,7 +659,11 @@ app.post(
         const jobId = randomUUID();
         const claimId = resolveClaimId(req);
         const authedUser = getAuthedUser(req);
-        ensureClaim(claimId, authedUser.id, authedUser.fullname, authedUser.email, undefined, parseTitlePrefix(req));
+        // See parseClaimPeriod's own comment — every one of the 5 scan types' routes persists
+        // the declared claim period, not just the main timesheet route, so it survives a reload
+        // regardless of which scan type happens to create the claims row first.
+        const { claimStartDate, claimEndDate } = parseClaimPeriod(req);
+        ensureClaim(claimId, authedUser.id, authedUser.fullname, authedUser.email, undefined, parseTitlePrefix(req), claimStartDate, claimEndDate);
         payslipJobs.set(jobId, { status: "running", pages: [], result: null, error: null, userId: authedUser.id, userFullname: authedUser.fullname, userEmail: authedUser.email });
         acquireJobSlot()
             .then(() => runPayslipJob(jobId, claimId, undefined, files, rotations, excludedPages, interpretationHint))
@@ -743,6 +770,14 @@ app.get("/api/claims/:groupId", (req, res) => {
         groupId: req.params.groupId,
         title: group.claim?.title ?? group.scans.find(s => s.title)?.title ?? null,
         notes: group.claim?.notes ?? null,
+        // The declared Claim period (see ensureClaim/parseClaimPeriod) — restored into
+        // contractStartDate/contractEndDate client-side on reopen, so detectAndInsertMissingDays
+        // has something to re-derive missing-day placeholders from again, same as right after the
+        // original scan. A legacy pre-this-change claim (or one that never had a period declared)
+        // has no claims row, or has one with both still NULL — either way these just come back
+        // null, same as an unset field always has.
+        claimStartDate: group.claim?.claim_start_date ?? null,
+        claimEndDate: group.claim?.claim_end_date ?? null,
         createdAt: group.claim?.created_at ?? group.scans.map(s => s.created_at).sort().pop() ?? null,
         costUsd: authedUser.isAdmin ? totalCostUsd : undefined,
         types,
@@ -790,7 +825,17 @@ app.put("/api/claims/:groupId", express.json({ limit: "5mb" }), (req, res) => {
     // explicit "" clears it. See updateClaimFields's own comment on the same distinction.
     const notes = typeof req.body?.notes === "string" ? req.body.notes : undefined;
     const title = typeof req.body?.title === "string" ? req.body.title : undefined;
-    const updated = updateClaimFields(req.params.groupId, userId, perTypeRows, notes, title);
+    // Same undefined/null distinction as notes/title above — undefined (field not sent) leaves the
+    // stored claim period untouched; an explicit null clears it (the reviewer emptied the Claim
+    // period field); a malformed non-YMD string is treated as "not sent" rather than erroring, same
+    // leniency as parseClaimPeriod's own scan-time parsing.
+    const parseOptionalYmdOrNull = (v: unknown): string | null | undefined => {
+        if (v === undefined || v === null) return v as null | undefined;
+        return typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : undefined;
+    };
+    const claimStartDate = parseOptionalYmdOrNull(req.body?.claimStartDate);
+    const claimEndDate = parseOptionalYmdOrNull(req.body?.claimEndDate);
+    const updated = updateClaimFields(req.params.groupId, userId, perTypeRows, notes, title, claimStartDate, claimEndDate);
     if (!updated) return res.status(404).json({ error: "claim not found" });
     res.json({ success: true });
 });
@@ -918,9 +963,12 @@ app.post(
             const standardBreakHours = Number.isFinite(parsedBreakHours) && parsedBreakHours >= 0 ? parsedBreakHours : 1;
             const parsedFallbackYear = Number(req.body.fallbackYear);
             const fallbackYear = Number.isFinite(parsedFallbackYear) && SUPPORTED_YEARS.includes(parsedFallbackYear) ? parsedFallbackYear : undefined;
-            const isYmd = (v: unknown): v is string => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v);
-            const claimStartDate = isYmd(req.body.claimStartDate) ? req.body.claimStartDate : undefined;
-            const claimEndDate = isYmd(req.body.claimEndDate) ? req.body.claimEndDate : undefined;
+            const { claimStartDate, claimEndDate } = parseClaimPeriod(req);
+            // This claim already exists by definition (appending to it) — ensureClaim's INSERT OR
+            // IGNORE is a no-op here, but its trailing UPDATE still pushes a corrected claim period
+            // (if the caseworker changed the Claim period fields before appending more files) into
+            // the existing row. See ensureClaim/parseClaimPeriod's own comments.
+            ensureClaim(claimId, authedUser.id, authedUser.fullname, authedUser.email, undefined, undefined, claimStartDate, claimEndDate);
 
             const controller = new AbortController();
             processJobs.set(jobId, {

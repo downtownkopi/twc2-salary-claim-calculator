@@ -691,8 +691,8 @@
     .row-source-highlight {
       display: none;
       position: absolute;
-      border: 2px solid #ff5252;
-      background: rgba(255, 82, 82, 0.18);
+      border: 2px solid #7c3aed;
+      background: rgba(124, 58, 237, 0.18);
       border-radius: 3px;
       pointer-events: none;
       box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.6);
@@ -831,7 +831,7 @@
     .mb-row:hover,
     .mc-row:hover,
     .review-row:hover {
-      background: rgba(255, 82, 82, 0.18);
+      background: rgba(124, 58, 237, 0.18);
     }
 
     /* Marks a field the reviewer has hand-edited away from its scanned value (red outline), and
@@ -841,14 +841,14 @@
      editable table (timesheet, bank, medical bills, medical cert, payslip, IPA) without touching
      each one's render function. */
     .field-edited {
-      outline: 2px solid #d33 !important;
+      outline: 2px solid #7c3aed !important;
       outline-offset: -1px;
     }
 
     tr.row-edited,
     li.row-edited,
     .ipa-field-group.row-edited {
-      background: rgba(211, 51, 51, 0.12) !important;
+      background: rgba(124, 58, 237, 0.12) !important;
     }
 
     .inline-review-row .field-group {
@@ -3579,6 +3579,10 @@
         // parens) that aren't safe to drop straight into a selector.
         const reviewRows = data.reviewRows || [];
         const lists = pageReviewList.querySelectorAll('.review-target-list');
+        // Tracks which saved rows got claimed by a real page below, so the leftover/orphaned ones
+        // (see the leftoverRows block after this loop) can be told apart from a row that's simply
+        // not from this claim at all.
+        const matchedRows = [];
         sortedPageReviews.forEach((page, idx) => {
           const container = lists[idx];
           if (!container) return;
@@ -3596,7 +3600,22 @@
           if (droppedSlot) droppedSlot.innerHTML = renderDroppedDatesNote(page, matching);
 
           wireRosterPicker(container, page);
+          matchedRows.push(...matching);
         });
+        // A saved row that traces back to NO real page here (most commonly the claim-period
+        // catch-all card's own sentinel source, 'auto-inserted (missing day)' — see
+        // getClaimPeriodExtraList's own comment) would otherwise just vanish on reopen: it was
+        // genuinely saved (collectAllReviewRowsWithSource includes it), but the per-page matching
+        // above only ever looks for a real page.source match, never reconstructs that catch-all
+        // card itself. Restoring it here, BEFORE detectAndInsertMissingDays runs below, means those
+        // dates are already "accounted for" by the time it checks — so a previously-saved real
+        // correction (e.g. the reviewer typed actual observed times into an auto-filled public
+        // holiday row) survives reopening instead of being silently replaced with a fresh guess.
+        const leftoverRows = reviewRows.filter(r => !matchedRows.includes(r) && r.date);
+        if (leftoverRows.length > 0) {
+          const extraList = getClaimPeriodExtraList();
+          for (const row of leftoverRows) insertReviewRowSorted(extraList, row);
+        }
         // Each page card also got its own "+ Add day" button (see renderPageReview) — wire each one
         // to append into ITS OWN mini-list (same position-matching as above), so a manually-added
         // day lands right under the page it belongs to instead of one shared list at the page bottom.
@@ -5611,6 +5630,33 @@
       appendReviewRow(container, row, beforeEl);
     }
 
+    // Hoisted out of detectAndInsertMissingDays (its only caller until now) so renderFinalResult's
+    // own per-page row-matching pass (right after a history reload) can also reuse it — a saved
+    // row whose `source` is this card's own sentinel ('auto-inserted (missing day)'/'manually
+    // added') matches no real page's source, so without a dedicated card to land in, those rows
+    // have nowhere to render and silently vanish from the reopened claim even though they were
+    // genuinely saved (see collectAllReviewRowsWithSource and this card's own id below). No
+    // memoized local variable needed (unlike the old closure version) — the DOM query itself is
+    // cheap and this now gets called from two different functions that don't share a closure.
+    /** Finds (or creates) the catch-all "no matching scanned page" card, for a date with no real page to attach to. */
+    function getClaimPeriodExtraList() {
+      const existing = pageReviewList.querySelector('#claimPeriodExtraCard .inline-review-list');
+      if (existing) return existing;
+      const card = document.createElement('div');
+      card.className = 'page-review-row';
+      card.id = 'claimPeriodExtraCard';
+      card.innerHTML = `
+    <div class="page-review-details">
+      <div class="page-review-source"><span>Claim period — no matching scanned page</span></div>
+      <div class="review-hint">These dates fall inside the declared Claim period, but no uploaded
+        timesheet page covers that week or month — filled in with the default shift timing since
+        there's no page to review them against.</div>
+      <ul class="inline-review-list"></ul>
+    </div>`;
+      pageReviewList.appendChild(card);
+      return card.querySelector('.inline-review-list');
+    }
+
     // Runs automatically once a scan's rows are all rendered (see renderFinalResult) — silently does
     // nothing if there's not enough data yet (no rows, or no default shift timing set), since there's
     // no user action here to report back to.
@@ -5722,10 +5768,16 @@
       // inserting a fabricated default-shift row over that would silently replace "we're unsure,
       // please check the source PDF" with what looks like a verified, confident row — worse than the
       // honest gap this feature exists to flag in the first place. Any warning naming this exact date
-      // (regardless of category — the common thread is "the pipeline already has something to say
-      // about this date") disqualifies it from auto-insert.
+      // disqualifies it from auto-insert — EXCEPT "missing_data" (lib/jobs/timesheetJob.ts's final
+      // coverage check), whose own message says the opposite ("has no entry anywhere — not read by
+      // any scan attempt on any page"): that's precisely the genuine gap this feature exists to
+      // fill, not a disputed reading to defer to the caseworker. Excluding it here used to mean a
+      // date with truly nothing on the source page (as opposed to an illegible/disputed one) got
+      // silently skipped by BOTH the server's own defaulting (never had a row in the first place)
+      // AND this auto-insert pass (blocked by its own "no entry" warning) — ending up permanently
+      // blank with no path to ever getting filled in.
       const datesWithWarnings = new Set(
-        (currentPageReviews || []).flatMap(page => (page.warnings || []).map(w => w.date).filter(Boolean))
+        (currentPageReviews || []).flatMap(page => (page.warnings || []).filter(w => w.category !== 'missing_data').map(w => w.date).filter(Boolean))
       );
 
       // Same "dash = deliberate signal, resolve it" treatment this app already gives an explicit
@@ -5764,35 +5816,19 @@
       // Scoped to pageReviewList specifically — .page-review-row is also used by the IPA and bank
       // statement cards now (page-by-page review), which don't have a .review-target-list and would
       // otherwise throw inside findPageListForWeek, silently aborting this whole function before any
-      // row got inserted.
-      const pageCards = [...pageReviewList.querySelectorAll('.page-review-row')];
+      // row got inserted. Also excludes the claim-period catch-all card itself (getClaimPeriodExtraList
+      // below) for the exact same reason — it shares pageReviewList AND the .page-review-row class
+      // with real page cards, but has no .review-target-list of its own either. Used to only matter
+      // within a single call (the card didn't exist yet when pageCards was first captured each time),
+      // but the reload path now creates it well before this function ever runs, so it's routinely
+      // already present here — explicit exclusion instead of relying on creation order.
+      const pageCards = [...pageReviewList.querySelectorAll('.page-review-row')].filter(c => c.id !== 'claimPeriodExtraCard');
       // Last-resort fallback once the claim period is the fill source: a declared period can span
       // months with literally zero uploaded timesheet pages at all (e.g. only 3 of 12 months were
       // scanned), so there may be no page card to attach some missing dates to by week OR month.
       // Every single declared day still has to surface somewhere rather than being silently
-      // dropped — this catch-all card holds exactly those orphaned dates. Created once, reused for
-      // every date that needs it, and excluded from pageCards above (captured before this exists)
-      // so it never gets mistaken for a real page when matching some OTHER date by week/month.
-      let claimPeriodExtraList = null;
-      function getClaimPeriodExtraList() {
-        if (claimPeriodExtraList) return claimPeriodExtraList;
-        const existing = pageReviewList.querySelector('#claimPeriodExtraCard .inline-review-list');
-        if (existing) { claimPeriodExtraList = existing; return existing; }
-        const card = document.createElement('div');
-        card.className = 'page-review-row';
-        card.id = 'claimPeriodExtraCard';
-        card.innerHTML = `
-    <div class="page-review-details">
-      <div class="page-review-source"><span>Claim period — no matching scanned page</span></div>
-      <div class="review-hint">These dates fall inside the declared Claim period, but no uploaded
-        timesheet page covers that week or month — filled in with the default shift timing since
-        there's no page to review them against.</div>
-      <ul class="inline-review-list"></ul>
-    </div>`;
-        pageReviewList.appendChild(card);
-        claimPeriodExtraList = card.querySelector('.inline-review-list');
-        return claimPeriodExtraList;
-      }
+      // dropped — this catch-all card (getClaimPeriodExtraList, hoisted above) holds exactly those
+      // orphaned dates, reused across calls via its own id rather than a local memo now.
       for (const dateStr of missingDates) {
         // Same-week match first (keeps the row visually next to its real neighbours), then same-
         // MONTH as a fallback, then the claim-period catch-all card above if neither exists.
@@ -10074,6 +10110,12 @@
       const caseNoteInputEl = document.getElementById('caseNoteInput');
       caseNoteInputEl.value = group.notes || '';
       caseNoteInputEl.disabled = viewingAsAdminReadOnly;
+      // Restored BEFORE the timesheet section renders below — detectAndInsertMissingDays (called
+      // from inside renderFinalResult) reads these fields live to decide which dates are "missing"
+      // from the declared Claim period, and has nothing to work with if they're left blank on
+      // reopen. See ensureClaim/parseClaimPeriod (server-side) for where these get persisted.
+      document.getElementById('contractStartDate').value = group.claimStartDate || '';
+      document.getElementById('contractEndDate').value = group.claimEndDate || '';
       document.getElementById('claimTitleWrap').style.display = viewingAsAdminReadOnly ? 'none' : '';
       document.getElementById('claimTitleDisplay').textContent = group.title ? `Case ID: ${group.title}` : 'No case ID set yet.';
       document.getElementById('titlePrefixRegenerateInput').value = '';
@@ -10225,10 +10267,17 @@
           types[scanType] = { rows: collector(), ipa: scanType === 'timesheet' ? collectCurrentIpaFields() : undefined };
         }
         const notes = document.getElementById('caseNoteInput').value;
+        // Sent as explicit null (not omitted) when blank — an empty Claim period field means the
+        // reviewer deliberately cleared it, which should actually clear the stored value too (see
+        // the PUT route's own undefined-vs-null distinction), not leave a stale date behind from
+        // before. Lets a correction made while reviewing a reopened claim (not just the original
+        // scan submit) survive the next reload too — see ensureClaim/parseClaimPeriod server-side.
+        const claimStartDate = document.getElementById('contractStartDate').value || null;
+        const claimEndDate = document.getElementById('contractEndDate').value || null;
         const res = await fetch(`/api/claims/${currentHistoryScanId}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ types, notes }),
+          body: JSON.stringify({ types, notes, claimStartDate, claimEndDate }),
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || `Server returned ${res.status}`);

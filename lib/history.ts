@@ -45,15 +45,32 @@ db.exec(`
 // one scan type, that should survive even if an individual scan type's result_json shape changes.
 db.exec(`
   CREATE TABLE IF NOT EXISTS claims (
-    id              TEXT PRIMARY KEY,
-    user_id         INTEGER NOT NULL,
-    user_fullname   TEXT NOT NULL,
-    user_email      TEXT NOT NULL,
-    title           TEXT,
-    notes           TEXT,
-    created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+    id                TEXT PRIMARY KEY,
+    user_id           INTEGER NOT NULL,
+    user_fullname     TEXT NOT NULL,
+    user_email        TEXT NOT NULL,
+    title             TEXT,
+    notes             TEXT,
+    claim_start_date  TEXT,
+    claim_end_date    TEXT,
+    created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
   );
 `);
+
+// `CREATE TABLE IF NOT EXISTS` above only applies to a brand-new DB file — an existing deployment's
+// scans/claims tables predate these columns, so they need an explicit, idempotent ALTER TABLE
+// instead. Nullable on purpose: every claim persisted before this change has both NULL, same
+// "silently absent, not a migration failure" convention as claim_id below — a reopened pre-existing
+// claim just shows blank Claim period fields, same as it always did until now.
+{
+    const existingClaimCols = db.prepare(`PRAGMA table_info(claims)`).all() as { name: string }[];
+    if (!existingClaimCols.some(c => c.name === "claim_start_date")) {
+        db.exec(`ALTER TABLE claims ADD COLUMN claim_start_date TEXT`);
+    }
+    if (!existingClaimCols.some(c => c.name === "claim_end_date")) {
+        db.exec(`ALTER TABLE claims ADD COLUMN claim_end_date TEXT`);
+    }
+}
 
 // `CREATE TABLE IF NOT EXISTS` above only applies to a brand-new DB file — an existing deployment's
 // scans table predates this column, so it needs an explicit, idempotent ALTER TABLE instead.
@@ -92,6 +109,8 @@ export type ClaimRow = {
     user_email: string;
     title: string | null;
     notes: string | null;
+    claim_start_date: string | null;
+    claim_end_date: string | null;
     created_at: string;
 };
 
@@ -228,11 +247,21 @@ export function nextTitleForPrefix(prefix: string): string {
  * "456K-Hamid") — unlike `notes`, every one of the 5 scan types' own routes can pass this (a
  * payslip-only claim should still be able to get a title), so the same "only fill if still unset"
  * guard applies regardless of which scan type's request happens to create the row first.
+ * @param claimStartDate - The declared Claim period start (YYYY-MM-DD), from the same form field
+ * every one of the 5 scan types' routes can read off req.body. Unlike notes/title, this is always
+ * OVERWRITTEN (not "only fill if still unset") — it reflects the caseworker's CURRENT declared
+ * period, not a one-time annotation, so correcting it on a later submit (e.g. "Add more timesheet
+ * files" against an existing claim) should actually take effect rather than being stuck at
+ * whichever value happened to be typed in on the very first submit. Needed so the declared period
+ * survives a page reload/reopen — without it, detectAndInsertMissingDays (public/index.html) has
+ * no claim period to re-derive a missing month's placeholder rows from on reopen, even though the
+ * caseworker already declared one before the original scan.
+ * @param claimEndDate - Same as {@link claimStartDate} but for the declared claim period end.
  */
-export function ensureClaim(claimId: string, userId: number, userFullname: string, userEmail: string, notes?: string | null, titlePrefix?: string): void {
+export function ensureClaim(claimId: string, userId: number, userFullname: string, userEmail: string, notes?: string | null, titlePrefix?: string, claimStartDate?: string, claimEndDate?: string): void {
     db.prepare(
-        `INSERT OR IGNORE INTO claims (id, user_id, user_fullname, user_email, notes) VALUES (@id, @userId, @userFullname, @userEmail, @notes)`
-    ).run({ id: claimId, userId, userFullname, userEmail, notes: notes ?? null });
+        `INSERT OR IGNORE INTO claims (id, user_id, user_fullname, user_email, notes, claim_start_date, claim_end_date) VALUES (@id, @userId, @userFullname, @userEmail, @notes, @claimStartDate, @claimEndDate)`
+    ).run({ id: claimId, userId, userFullname, userEmail, notes: notes ?? null, claimStartDate: claimStartDate ?? null, claimEndDate: claimEndDate ?? null });
     if (notes) {
         db.prepare(`UPDATE claims SET notes = COALESCE(notes, @notes) WHERE id = @id`).run({ id: claimId, notes });
     }
@@ -242,6 +271,19 @@ export function ensureClaim(claimId: string, userId: number, userFullname: strin
             const generated = nextTitleForPrefix(titlePrefix);
             db.prepare(`UPDATE claims SET title = COALESCE(title, @title) WHERE id = @id`).run({ id: claimId, title: generated });
         }
+    }
+    // Unconditional overwrite (not COALESCE) — the INSERT OR IGNORE above only takes effect on the
+    // very first call for this claimId; every subsequent call (a later scan type in the same
+    // submit, or a wholly separate "Add more files" submit) still needs to push its own current
+    // claimStartDate/claimEndDate into an ALREADY-EXISTING row, which INSERT OR IGNORE silently
+    // skips. undefined (field genuinely not sent this call) leaves the stored value untouched;
+    // only an actually-provided value overwrites.
+    if (claimStartDate !== undefined || claimEndDate !== undefined) {
+        const sets: string[] = [];
+        const params: Record<string, unknown> = { id: claimId };
+        if (claimStartDate !== undefined) { sets.push("claim_start_date = @claimStartDate"); params.claimStartDate = claimStartDate; }
+        if (claimEndDate !== undefined) { sets.push("claim_end_date = @claimEndDate"); params.claimEndDate = claimEndDate; }
+        db.prepare(`UPDATE claims SET ${sets.join(", ")} WHERE id = @id`).run(params);
     }
 }
 
@@ -578,6 +620,12 @@ export function replaceScanPage(
  * `null`/`''` clears it.
  * @param title - The claim's own title, independent of any scan type's own `title` column.
  * `undefined` leaves it untouched.
+ * @param claimStartDate - The declared Claim period start (YYYY-MM-DD), edited from the reopened
+ * claim's own Claim period fields. `undefined` leaves it untouched; `null` clears it. Lets a
+ * caseworker correct/declare the period on a reopened claim that never had one (or had the wrong
+ * one) without needing a fresh scan submit — see ensureClaim's own comment for why this needs to
+ * survive at all (public/index.html's detectAndInsertMissingDays reads it back out on reopen).
+ * @param claimEndDate - Same as {@link claimStartDate} but for the declared claim period end.
  * @returns `true` if anything matched (at least one scan row updated, or the claims row
  * created/updated), `false` if this groupId+userId matched nothing at all.
  */
@@ -586,7 +634,9 @@ export function updateClaimFields(
     userId: number,
     perTypeRows: Partial<Record<ScanType, { rows: unknown[]; ipa?: unknown }>>,
     notes?: string | null,
-    title?: string | null
+    title?: string | null,
+    claimStartDate?: string | null,
+    claimEndDate?: string | null
 ): boolean {
     const scans = scansForGroup(groupId, userId);
     if (scans.length === 0) return false;
@@ -615,7 +665,7 @@ export function updateClaimFields(
             db.prepare(`UPDATE scans SET result_json = @resultJson WHERE id = @id`).run({ id: scan.id, resultJson: JSON.stringify(result) });
         }
 
-        if (notes !== undefined || title !== undefined) {
+        if (notes !== undefined || title !== undefined || claimStartDate !== undefined || claimEndDate !== undefined) {
             matchedAny = true;
             const existingClaim = db.prepare(`SELECT * FROM claims WHERE id = @groupId`).get({ groupId }) as ClaimRow | undefined;
             if (existingClaim) {
@@ -623,6 +673,8 @@ export function updateClaimFields(
                 const params: Record<string, unknown> = { groupId };
                 if (notes !== undefined) { sets.push("notes = @notes"); params.notes = notes; }
                 if (title !== undefined) { sets.push("title = @title"); params.title = title; }
+                if (claimStartDate !== undefined) { sets.push("claim_start_date = @claimStartDate"); params.claimStartDate = claimStartDate; }
+                if (claimEndDate !== undefined) { sets.push("claim_end_date = @claimEndDate"); params.claimEndDate = claimEndDate; }
                 db.prepare(`UPDATE claims SET ${sets.join(", ")} WHERE id = @groupId`).run(params);
             } else {
                 // Lazy upgrade: this groupId has never had a real claims row (every matching scan is
@@ -632,8 +684,11 @@ export function updateClaimFields(
                 // first-class claim, same as one created via ensureClaim at submit time.
                 const anyScan = scans[0];
                 db.prepare(
-                    `INSERT INTO claims (id, user_id, user_fullname, user_email, title, notes) VALUES (@id, @userId, @userFullname, @userEmail, @title, @notes)`
-                ).run({ id: groupId, userId: anyScan.user_id, userFullname: anyScan.user_fullname, userEmail: anyScan.user_email, title: title ?? null, notes: notes ?? null });
+                    `INSERT INTO claims (id, user_id, user_fullname, user_email, title, notes, claim_start_date, claim_end_date) VALUES (@id, @userId, @userFullname, @userEmail, @title, @notes, @claimStartDate, @claimEndDate)`
+                ).run({
+                    id: groupId, userId: anyScan.user_id, userFullname: anyScan.user_fullname, userEmail: anyScan.user_email,
+                    title: title ?? null, notes: notes ?? null, claimStartDate: claimStartDate ?? null, claimEndDate: claimEndDate ?? null,
+                });
                 db.prepare(`UPDATE scans SET claim_id = @groupId WHERE COALESCE(claim_id, id) = @groupId AND claim_id IS NULL`).run({ groupId });
             }
         }
