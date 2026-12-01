@@ -5714,10 +5714,13 @@
           if (accountedDates.has(dateStr)) continue;
           if (datesWithWarnings.has(dateStr)) continue;
           if (d.getDay() === restDayOfWeek) { missingRestDates.push(dateStr); continue; }
-          // A public holiday with no extracted entry is genuinely ambiguous (worker may have taken
-          // it off, same as a rest day) — fabricating a full default-shift workday here would be a
-          // guess this feature isn't meant to make, so leave it for the caseworker to check by hand.
-          if (isPublicHoliday(dateStr)) continue;
+          // A public holiday with no extracted entry used to be skipped here (left for the
+          // caseworker to check by hand, same ambiguity as a missing rest day) — but a caseworker
+          // actively claiming through a month with no timesheet at all (e.g. only part of the
+          // claim period was ever scanned) wants every missing day auto-filled the same way,
+          // public holiday included, rather than silently losing just that one day from the
+          // auto-fill pass. Falls through to the same default-shift treatment as any other missing
+          // weekday — still flagged/guessed, still meant to be verified against a real source.
           missingDates.push(dateStr);
         }
       }
