@@ -3919,6 +3919,20 @@
       // mismatch, the three Employment Act guardrails for this row, and the monthly OT total (which
       // this row contributes to).
       function onRowChanged() {
+        // restDay has no live checkbox (see dataset.restDay's own comment above) — but a reviewer
+        // typing in BOTH a real start and end time is itself the signal this day WAS actually
+        // worked, whether it's the declared weekly rest day or a public holiday auto-filled blank
+        // (see detectAndInsertMissingDays). Without this, rowNetHours keeps returning null for the
+        // typed times (short-circuits on dataset.restDay==='1' before ever looking at the fields),
+        // which silently drops the typed times from OT, rest-day-worked pay, AND the public-holiday-
+        // worked bonus alike — the reviewer's edit would have no effect at all. One-way: once real
+        // times are entered this row is treated as worked from here on, even if a field is cleared
+        // again afterwards (matches resetRowToDefault's own one-way "Default" button elsewhere).
+        if (li.dataset.restDay === '1') {
+          const hasStart = timeInputToHHMM(li.querySelector('.f-start').value) !== null;
+          const hasEnd = timeInputToHHMM(li.querySelector('.f-end').value) !== null;
+          if (hasStart && hasEnd) li.dataset.restDay = '';
+        }
         checkBreakMismatch(li);
         recomputeRowGuardrails(li);
         recomputeMonthlyOtCap();
@@ -5708,24 +5722,29 @@
       // the source PDF" coverage warning later, even though the declared pattern already answers it).
       const missingDates = [];
       const missingRestDates = [];
+      const missingPublicHolidayDates = [];
       for (const range of fillRanges) {
         for (let d = new Date(range.fillStart); d <= range.fillEnd; d.setDate(d.getDate() + 1)) {
           const dateStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
           if (accountedDates.has(dateStr)) continue;
           if (datesWithWarnings.has(dateStr)) continue;
           if (d.getDay() === restDayOfWeek) { missingRestDates.push(dateStr); continue; }
-          // A public holiday with no extracted entry used to be skipped here (left for the
-          // caseworker to check by hand, same ambiguity as a missing rest day) — but a caseworker
-          // actively claiming through a month with no timesheet at all (e.g. only part of the
-          // claim period was ever scanned) wants every missing day auto-filled the same way,
-          // public holiday included, rather than silently losing just that one day from the
-          // auto-fill pass. Falls through to the same default-shift treatment as any other missing
-          // weekday — still flagged/guessed, still meant to be verified against a real source.
+          // A public holiday with no extracted entry is a different shape of "missing" from an
+          // ordinary missing workday — a monthly-rated worker is still entitled to that day's basic
+          // pay whether or not they actually worked it (so it must still count as claimed — see
+          // claimedDatesByMonth below, which only excludes the declared WEEKLY rest day, not a
+          // restDay-flagged row like this one), but with no timesheet entry there's no actual
+          // evidence they worked it, so it must NOT get clock times, OT, or the separate
+          // worked-a-public-holiday bonus (computeRestDayPay/t.phPay both key off the restDay
+          // checkbox, not the weekday) — those over-claim exactly as much as the old "skip
+          // entirely" behavior under-claimed. Routed through the same blank/restDay-style row as a
+          // missing weekly rest day, just with its own explanatory note.
+          if (isPublicHoliday(dateStr)) { missingPublicHolidayDates.push(dateStr); continue; }
           missingDates.push(dateStr);
         }
       }
 
-      if (missingDates.length === 0 && missingRestDates.length === 0) return;
+      if (missingDates.length === 0 && missingRestDates.length === 0 && missingPublicHolidayDates.length === 0) return;
 
       // Scoped to pageReviewList specifically — .page-review-row is also used by the IPA and bank
       // statement cards now (page-by-page review), which don't have a .review-target-list and would
@@ -5786,6 +5805,20 @@
           restDay: true,
           guessed: false,
           notes: `Auto-confirmed as this worker's declared weekly rest day — no timesheet entry found (blank box), consistent with the declared rest day pattern. Verify against the source document.`,
+          source: 'auto-inserted (missing day)',
+          autoInserted: true,
+        });
+      }
+      for (const dateStr of missingPublicHolidayDates) {
+        const targetList = findPageListForWeek(dateStr, pageCards) || findPageListForMonth(dateStr, pageCards) || getClaimPeriodExtraList();
+        insertReviewRowSorted(targetList, {
+          date: dateStr,
+          clockIn: null,
+          clockOut: null,
+          breakHours: null,
+          restDay: true,
+          guessed: false,
+          notes: `❗ ${publicHolidayName(dateStr)} (public holiday) — no timesheet entry found. Still counted toward this month's claimed days (basic pay owed whether or not worked), but NOT assumed worked — no OT or public-holiday-worked bonus added. If the worker DID work this day, uncheck rest day and fill in the actual clock times.`,
           source: 'auto-inserted (missing day)',
           autoInserted: true,
         });
