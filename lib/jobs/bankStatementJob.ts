@@ -136,44 +136,66 @@ export async function runBankStatementJob(
 
     async function processBankPage(fi: number, pi: number, orderIndex: number): Promise<void> {
         const file = files[fi];
-        const images = imagesByFile[fi]!;
-        const key = `${fi}-${pi}`;
-        const rotation = rotations[key] || 0;
-        if (rotation) await images.set(pi, await rotateImage(await images.get(pi), rotation));
-        const pageImage = await images.get(pi);
-
         const source = `${file.originalname} p${pi + 1}`;
-        const page: BankStatementPageResult = { source, image: await resizeForDisplay(pageImage, 1400), fileIndex: fi, pageIndex: pi, transactions: [] };
-        // Same SCAN_TEMPERATURES multi-attempt pattern as timesheet scanning — a single pass here
-        // can genuinely miss a page's transaction entirely (the bug this was added to fix: one
-        // deterministic attempt skipped 2 of 3 real payments on a page, understating what the
-        // worker was actually paid). mergeTransactionAttempts unions whatever each attempt caught.
-        const results = await runSequentially(
-            SCAN_TEMPERATURES.map(({ temperature, seed }) => () => extractMatchingTransactions(pageImage, temperature, seed, interpretationHint))
-        );
-        const attempts: BankTransaction[][] = [];
-        let failedCount = 0;
-        for (const result of results) {
-            if (result.status === "fulfilled") {
-                attempts.push(result.value.transactions);
-                totalCostUsd += result.value.cost;
-            } else {
-                failedCount++;
-                console.error(`bank statement scan failed for ${source}:`, result.reason);
+        // Wrapped end-to-end (not just the SCAN_TEMPERATURES attempts below) — a failure in image
+        // loading/rotation/resize (e.g. a vision-model timeout during rotateImage's own OCR-less
+        // path, or a corrupt page) used to propagate straight out of this function. The only caller
+        // (the pump loop below) attaches `.finally()`, not `.catch()`, so that escaped as a genuine
+        // Node `unhandledRejection` — logged by the process-level safety net but otherwise silent —
+        // and left `pages[orderIndex]` permanently `undefined`, which `orderedPages`'s filter then
+        // drops entirely: the page just vanished from results with no visible error to the
+        // caseworker. Catching here instead records a real (empty-transactions) page so it still
+        // shows up in the review list, with the failure visible in the page's own source label.
+        try {
+            const images = imagesByFile[fi]!;
+            const key = `${fi}-${pi}`;
+            const rotation = rotations[key] || 0;
+            if (rotation) await images.set(pi, await rotateImage(await images.get(pi), rotation));
+            const pageImage = await images.get(pi);
+
+            const page: BankStatementPageResult = { source, image: await resizeForDisplay(pageImage, 1400), fileIndex: fi, pageIndex: pi, transactions: [] };
+            // Same SCAN_TEMPERATURES multi-attempt pattern as timesheet scanning — a single pass here
+            // can genuinely miss a page's transaction entirely (the bug this was added to fix: one
+            // deterministic attempt skipped 2 of 3 real payments on a page, understating what the
+            // worker was actually paid). mergeTransactionAttempts unions whatever each attempt caught.
+            const results = await runSequentially(
+                SCAN_TEMPERATURES.map(({ temperature, seed }) => () => extractMatchingTransactions(pageImage, temperature, seed, interpretationHint))
+            );
+            const attempts: BankTransaction[][] = [];
+            let failedCount = 0;
+            for (const result of results) {
+                if (result.status === "fulfilled") {
+                    attempts.push(result.value.transactions);
+                    totalCostUsd += result.value.cost;
+                } else {
+                    failedCount++;
+                    console.error(`bank statement scan failed for ${source}:`, result.reason);
+                }
             }
-        }
-        if (failedCount > 0) {
-            const reduced = Math.max(1, Math.floor(pageConcurrencyLimit / 2));
-            if (reduced < pageConcurrencyLimit) {
-                console.warn(`${source}: ${failedCount}/${SCAN_TEMPERATURES.length} scan attempts failed — reducing page concurrency ${pageConcurrencyLimit} -> ${reduced} for the rest of this job`);
-                pageConcurrencyLimit = reduced;
+            if (failedCount > 0) {
+                const reduced = Math.max(1, Math.floor(pageConcurrencyLimit / 2));
+                if (reduced < pageConcurrencyLimit) {
+                    console.warn(`${source}: ${failedCount}/${SCAN_TEMPERATURES.length} scan attempts failed — reducing page concurrency ${pageConcurrencyLimit} -> ${reduced} for the rest of this job`);
+                    pageConcurrencyLimit = reduced;
+                }
             }
+            page.transactions = mergeTransactionAttempts(attempts);
+            pages[orderIndex] = page;
+            // Non-null: job was checked right after the bankJobs.get() above (this closure captures
+            // that same guaranteed-non-null reference, which TS's narrowing doesn't see through).
+            if (job!.status === "running") job!.pages[orderIndex] = page; // live snapshot for polling clients
+        } catch (e: any) {
+            console.error(`bank statement page failed to load/process for ${source}:`, e);
+            const errorPage: BankStatementPageResult = {
+                source: `${source} — failed to process (${e.message || e}), please re-upload or rescan this page`,
+                image: "",
+                fileIndex: fi,
+                pageIndex: pi,
+                transactions: [],
+            };
+            pages[orderIndex] = errorPage;
+            if (job!.status === "running") job!.pages[orderIndex] = errorPage;
         }
-        page.transactions = mergeTransactionAttempts(attempts);
-        pages[orderIndex] = page;
-        // Non-null: job was checked right after the bankJobs.get() above (this closure captures
-        // that same guaranteed-non-null reference, which TS's narrowing doesn't see through).
-        if (job!.status === "running") job!.pages[orderIndex] = page; // live snapshot for polling clients
     }
 
     if (pageTasks.length > 0) {

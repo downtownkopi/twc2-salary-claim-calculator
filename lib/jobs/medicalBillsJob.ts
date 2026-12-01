@@ -129,38 +129,55 @@ export async function runMedicalBillsJob(
 
     async function processMedicalPage(fi: number, pi: number, orderIndex: number): Promise<void> {
         const file = files[fi];
-        const images = imagesByFile[fi]!;
-        const key = `${fi}-${pi}`;
-        const rotation = rotations[key] || 0;
-        if (rotation) await images.set(pi, await rotateImage(await images.get(pi), rotation));
-        const pageImage = await images.get(pi);
-
         const source = `${file.originalname} p${pi + 1}`;
-        const page: MedicalBillsPageResult = { source, image: await resizeForDisplay(pageImage, 1400), fileIndex: fi, pageIndex: pi, entries: [] };
-        const results = await runSequentially(
-            SCAN_TEMPERATURES.map(({ temperature, seed }) => () => extractMedicalBillEntries(pageImage, temperature, seed, interpretationHint))
-        );
-        const attempts: MedicalBillEntry[][] = [];
-        let failedCount = 0;
-        for (const result of results) {
-            if (result.status === "fulfilled") {
-                attempts.push(result.value.entries);
-                totalCostUsd += result.value.cost;
-            } else {
-                failedCount++;
-                console.error(`medical bills scan failed for ${source}:`, result.reason);
+        // Wrapped end-to-end — see bankStatementJob.ts's processBankPage for why: the only caller
+        // (the pump loop below) attaches `.finally()`, not `.catch()`, so a failure anywhere in this
+        // function used to escape as a genuine Node `unhandledRejection` and leave
+        // `pages[orderIndex]` permanently `undefined` (silently dropped from results).
+        try {
+            const images = imagesByFile[fi]!;
+            const key = `${fi}-${pi}`;
+            const rotation = rotations[key] || 0;
+            if (rotation) await images.set(pi, await rotateImage(await images.get(pi), rotation));
+            const pageImage = await images.get(pi);
+
+            const page: MedicalBillsPageResult = { source, image: await resizeForDisplay(pageImage, 1400), fileIndex: fi, pageIndex: pi, entries: [] };
+            const results = await runSequentially(
+                SCAN_TEMPERATURES.map(({ temperature, seed }) => () => extractMedicalBillEntries(pageImage, temperature, seed, interpretationHint))
+            );
+            const attempts: MedicalBillEntry[][] = [];
+            let failedCount = 0;
+            for (const result of results) {
+                if (result.status === "fulfilled") {
+                    attempts.push(result.value.entries);
+                    totalCostUsd += result.value.cost;
+                } else {
+                    failedCount++;
+                    console.error(`medical bills scan failed for ${source}:`, result.reason);
+                }
             }
-        }
-        if (failedCount > 0) {
-            const reduced = Math.max(1, Math.floor(pageConcurrencyLimit / 2));
-            if (reduced < pageConcurrencyLimit) {
-                console.warn(`${source}: ${failedCount}/${SCAN_TEMPERATURES.length} scan attempts failed — reducing page concurrency ${pageConcurrencyLimit} -> ${reduced} for the rest of this job`);
-                pageConcurrencyLimit = reduced;
+            if (failedCount > 0) {
+                const reduced = Math.max(1, Math.floor(pageConcurrencyLimit / 2));
+                if (reduced < pageConcurrencyLimit) {
+                    console.warn(`${source}: ${failedCount}/${SCAN_TEMPERATURES.length} scan attempts failed — reducing page concurrency ${pageConcurrencyLimit} -> ${reduced} for the rest of this job`);
+                    pageConcurrencyLimit = reduced;
+                }
             }
+            page.entries = mergeMedicalBillEntries(attempts);
+            pages[orderIndex] = page;
+            if (job!.status === "running") job!.pages[orderIndex] = page;
+        } catch (e: any) {
+            console.error(`medical bills page failed to load/process for ${source}:`, e);
+            const errorPage: MedicalBillsPageResult = {
+                source: `${source} — failed to process (${e.message || e}), please re-upload or rescan this page`,
+                image: "",
+                fileIndex: fi,
+                pageIndex: pi,
+                entries: [],
+            };
+            pages[orderIndex] = errorPage;
+            if (job!.status === "running") job!.pages[orderIndex] = errorPage;
         }
-        page.entries = mergeMedicalBillEntries(attempts);
-        pages[orderIndex] = page;
-        if (job!.status === "running") job!.pages[orderIndex] = page;
     }
 
     if (pageTasks.length > 0) {
