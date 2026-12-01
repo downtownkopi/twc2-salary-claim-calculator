@@ -626,8 +626,15 @@ export function replaceScanPage(
  * one) without needing a fresh scan submit — see ensureClaim's own comment for why this needs to
  * survive at all (public/index.html's detectAndInsertMissingDays reads it back out on reopen).
  * @param claimEndDate - Same as {@link claimStartDate} but for the declared claim period end.
+ * @param allowAnyOwner - True for an admin editing a claim they don't personally own (same
+ * cross-caseworker access the "All scans" dashboard's read side already has, see getClaimGroupAny)
+ * — skips the owner filter entirely instead of scoping to `userId`. `userId` is still passed
+ * through either way (unused for the lookup itself when this is true, but the "lazy upgrade"
+ * claims-row creation below always stamps the EXISTING scans' own owner, not the editor, so an
+ * admin's edits never silently reassign ownership).
  * @returns `true` if anything matched (at least one scan row updated, or the claims row
- * created/updated), `false` if this groupId+userId matched nothing at all.
+ * created/updated), `false` if this groupId+userId (or groupId alone, if allowAnyOwner) matched
+ * nothing at all.
  */
 export function updateClaimFields(
     groupId: string,
@@ -636,9 +643,10 @@ export function updateClaimFields(
     notes?: string | null,
     title?: string | null,
     claimStartDate?: string | null,
-    claimEndDate?: string | null
+    claimEndDate?: string | null,
+    allowAnyOwner: boolean = false
 ): boolean {
-    const scans = scansForGroup(groupId, userId);
+    const scans = scansForGroup(groupId, allowAnyOwner ? undefined : userId);
     if (scans.length === 0) return false;
 
     const txn = db.transaction(() => {
@@ -706,13 +714,16 @@ export function updateClaimFields(
  * to protect against here; a caseworker clicking "Generate ID" again after fixing a typo in the
  * prefix should always take effect.
  *
- * @returns The newly generated title, or `null` if `groupId`+`userId` matched no claim at all.
+ * @param allowAnyOwner - Same admin bypass as updateClaimFields's own param — true lets an admin
+ * (re)generate a title on a claim they don't personally own.
+ * @returns The newly generated title, or `null` if `groupId`+`userId` (or `groupId` alone, if
+ * `allowAnyOwner`) matched no claim at all.
  */
-export function setClaimTitle(groupId: string, userId: number, prefix: string): string | null {
-    const scans = scansForGroup(groupId, userId);
+export function setClaimTitle(groupId: string, userId: number, prefix: string, allowAnyOwner: boolean = false): string | null {
+    const scans = scansForGroup(groupId, allowAnyOwner ? undefined : userId);
     if (scans.length === 0) return null;
     const generated = nextTitleForPrefix(prefix);
-    const updated = updateClaimFields(groupId, userId, {}, undefined, generated);
+    const updated = updateClaimFields(groupId, userId, {}, undefined, generated, undefined, undefined, allowAnyOwner);
     return updated ? generated : null;
 }
 

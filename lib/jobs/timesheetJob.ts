@@ -61,6 +61,14 @@ export type PageReview = {
     warnings: FillWarning[];
     dataModel: PageDataModel;
     pageContext: string;
+    // This page's own resolved claim year/month, straight from extractPageContext's page-level
+    // header read — independent of whether any individual DAY on the page actually produced a row.
+    // Lets public/index.html's detectAndInsertMissingDays recognize "this page covers November
+    // 2026" even for a genuinely blank template (zero rows at all), which the row-date-only
+    // fallback it already has can't do on its own. null when this page printed no usable
+    // year/month label (see resolvedYearBySource/resolvedMonthBySource's own comments).
+    resolvedYear: number | null;
+    resolvedMonth: number | null;
     modelsUsed: string[]; // every model that touched this page — always PRIMARY_VISION_MODEL, plus FALLBACK_VISION_MODEL if that page's escalation step ran
     // Only set when dataModel is "worker_roster" — every non-struck-through worker row seen across
     // scan attempts (deduped by name), how confidently the target worker was auto-matched, and the
@@ -363,7 +371,7 @@ export async function runProcessJob(
     // real, correctly-scanned data. Each page keeps its own resolved year instead.
     const imagesByFile: PagedImages[] = [];
     const fileLoadErrors = new Map<number, string>();
-    const pageContextCache = new Map<string, { context: string; isTimesheet: boolean; dataModel: PageDataModel; year: number | null }>();
+    const pageContextCache = new Map<string, { context: string; isTimesheet: boolean; dataModel: PageDataModel; year: number | null; month: number | null }>();
     for (let fi = 0; fi < files.length; fi++) {
         const file = files[fi];
         try {
@@ -381,7 +389,7 @@ export async function runProcessJob(
             try {
                 const result = await extractPageContext(await imagesByFile[fi].get(i), timesheetModel, signal);
                 const validYear = result.year !== null && SUPPORTED_YEARS.includes(result.year) ? result.year : null;
-                pageContextCache.set(source, { context: result.context, isTimesheet: result.isTimesheet, dataModel: result.dataModel, year: validYear });
+                pageContextCache.set(source, { context: result.context, isTimesheet: result.isTimesheet, dataModel: result.dataModel, year: validYear, month: result.month });
                 addCost(timesheetModel, result.cost);
                 markModelUsed(source, timesheetModel);
             } catch {
@@ -409,10 +417,22 @@ export async function runProcessJob(
     // files have no guaranteed relationship to each other, so a year detected in file A must never
     // leak into file B's undated pages.
     const resolvedYearBySource = new Map<string, number>();
+    // Unlike year (one stable value typically shared across a whole file), MONTH is NOT
+    // forward/backward-filled from a neighboring page — a multi-page upload routinely has a
+    // DIFFERENT month on each page (e.g. one calendar-month sheet per page), so borrowing a
+    // neighbor's month would mislabel pages that genuinely belong to a different month. Each
+    // page's own resolved month stands alone, null if that specific page printed no month header —
+    // see its own use in the final pageReviews construction below (lets the client recognize "this
+    // page's whole month" even when zero rows were read off it, e.g. a genuinely blank template).
+    const resolvedMonthBySource = new Map<string, number>();
     for (let fi = 0; fi < files.length; fi++) {
         const images = imagesByFile[fi];
         if (!images) continue;
         const sources = Array.from({ length: images.length }, (_, i) => `${files[fi].originalname} p${i + 1}`).filter(s => pageContextCache.has(s));
+        for (const source of sources) {
+            const m = pageContextCache.get(source)!.month;
+            if (m !== null) resolvedMonthBySource.set(source, m);
+        }
         let lastKnown: number | null = null;
         for (const source of sources) {
             const y = pageContextCache.get(source)!.year;
@@ -832,7 +852,8 @@ export async function runProcessJob(
                     try {
                         const result = await extractPageContext(pageImage, timesheetModel, signal);
                         const validYear = result.year !== null && SUPPORTED_YEARS.includes(result.year) ? result.year : null;
-                        cached = { context: result.context, isTimesheet: result.isTimesheet, dataModel: result.dataModel, year: validYear };
+                        cached = { context: result.context, isTimesheet: result.isTimesheet, dataModel: result.dataModel, year: validYear, month: result.month };
+                        if (result.month !== null) resolvedMonthBySource.set(source, result.month);
                         addCost(timesheetModel, result.cost);
                         markModelUsed(source, timesheetModel);
                         // Same forward/backward-fill this page missed out on during the prescan pass
@@ -1676,6 +1697,8 @@ export async function runProcessJob(
                         warnings: warnings.filter(w => w.source.split(", ").includes(source)),
                         dataModel,
                         pageContext,
+                        resolvedYear: resolvedYearBySource.get(source) ?? null,
+                        resolvedMonth: resolvedMonthBySource.get(source) ?? null,
                         modelsUsed: [...(pageModelsUsed.get(source) ?? new Set<string>())],
                         rosterMatch: pageRosterMeta.get(source),
                         interpretationDisagreement: pageInterpretationDisagreement.get(source),
@@ -1908,6 +1931,8 @@ export async function runProcessJob(
             warnings: pageWarnings,
             dataModel: meta?.dataModel ?? "unclear",
             pageContext: meta?.pageContext ?? "",
+            resolvedYear: resolvedYearBySource.get(source) ?? null,
+            resolvedMonth: resolvedMonthBySource.get(source) ?? null,
             modelsUsed,
             rosterMatch: pageRosterMeta.get(source),
             interpretationDisagreement: pageInterpretationDisagreement.get(source),

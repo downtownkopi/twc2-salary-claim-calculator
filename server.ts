@@ -810,7 +810,8 @@ app.get("/api/history/:scanId/image/:ref", (req, res) => {
 // lib/history.ts's updateClaimFields) — this is how "manually add a bank transaction/payslip
 // entry with no file ever uploaded" gets persisted.
 app.put("/api/claims/:groupId", express.json({ limit: "5mb" }), (req, res) => {
-    const userId = getAuthedUser(req).id;
+    const authedUser = getAuthedUser(req);
+    const userId = authedUser.id;
     const rawTypes = req.body?.types;
     const perTypeRows: Partial<Record<ScanType, { rows: unknown[]; ipa?: unknown }>> = {};
     if (rawTypes && typeof rawTypes === "object") {
@@ -835,7 +836,9 @@ app.put("/api/claims/:groupId", express.json({ limit: "5mb" }), (req, res) => {
     };
     const claimStartDate = parseOptionalYmdOrNull(req.body?.claimStartDate);
     const claimEndDate = parseOptionalYmdOrNull(req.body?.claimEndDate);
-    const updated = updateClaimFields(req.params.groupId, userId, perTypeRows, notes, title, claimStartDate, claimEndDate);
+    // An admin can edit/save any claim, not just their own — same cross-caseworker access the "All
+    // scans" dashboard's read side already grants (getClaimGroupAny), extended to this write path.
+    const updated = updateClaimFields(req.params.groupId, userId, perTypeRows, notes, title, claimStartDate, claimEndDate, authedUser.isAdmin);
     if (!updated) return res.status(404).json({ error: "claim not found" });
     res.json({ success: true });
 });
@@ -845,12 +848,13 @@ app.put("/api/claims/:groupId", express.json({ limit: "5mb" }), (req, res) => {
 // that exact prefix, see lib/history.ts's nextTitleForPrefix). The explicit, caseworker-initiated
 // counterpart to ensureClaim's own automatic once-only fill at submit time — always overwrites any
 // existing title, since a caseworker clicking "Generate ID" again (e.g. after fixing a typo) means
-// it. Owner-scoped (setClaimTitle), same edit-class trust boundary as PUT/DELETE above.
+// it. Owner-scoped (setClaimTitle) unless the caller is an admin — same bypass as the PUT route
+// above, since the client now shows this control to an admin editing someone else's claim too.
 app.post("/api/claims/:groupId/generate-title", express.json({ limit: "1kb" }), (req, res) => {
-    const userId = getAuthedUser(req).id;
+    const authedUser = getAuthedUser(req);
     const prefix = typeof req.body?.prefix === "string" ? req.body.prefix.trim() : "";
     if (!prefix) return res.status(400).json({ error: "prefix required" });
-    const title = setClaimTitle(req.params.groupId as string, userId, prefix);
+    const title = setClaimTitle(req.params.groupId as string, authedUser.id, prefix, authedUser.isAdmin);
     if (title === null) return res.status(404).json({ error: "claim not found" });
     res.json({ title });
 });

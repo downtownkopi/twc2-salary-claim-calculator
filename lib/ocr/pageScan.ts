@@ -62,23 +62,24 @@ export type PageDataModel = "clock_times" | "hours_total" | "punch_log" | "worke
  * @param base64Image - The full, uncropped page image, base64-encoded.
  * @param model - Which model to call; defaults to {@link PRIMARY_VISION_MODEL}.
  * @returns `context` (a one-sentence summary of any page-level header/label found), `isTimesheet`,
- * `dataModel`, `year` (only if genuinely printed/typed on the document — never inferred from
- * handwritten row data), and this call's cost in USD.
+ * `dataModel`, `year`/`month` (only if genuinely printed/typed on the document — never inferred
+ * from handwritten row data), and this call's cost in USD.
  */
 export async function extractPageContext(
     base64Image: string,
     model: string = PRIMARY_VISION_MODEL,
     signal?: AbortSignal
-): Promise<{ context: string; isTimesheet: boolean; dataModel: PageDataModel; year: number | null; cost: number }> {
+): Promise<{ context: string; isTimesheet: boolean; dataModel: PageDataModel; year: number | null; month: number | null; cost: number }> {
     const prompt = `Look at this ENTIRE page of a worker's daily time/attendance record. It may be handwritten or typed, in any language, and in any layout — a row-per-day table, a calendar grid, a free-form list, a punch card, etc.
 
-Answer four things:
+Answer five things:
 1. context: Somewhere on the page — top, bottom, a corner, a margin, anywhere — there may be a title, header, label, or filename-like text indicating which calendar month (and possibly year) the date rows on this page belong to. There may also be other useful page-level context, like a worker's name. Reply with ONE short plain-text sentence stating what you found, e.g. "Header indicates December" or "No month header found, but page appears to be for a worker named Ahmad" or "No page-level context found."
 2. isTimesheet: true if this page genuinely contains a work time/attendance record for one or more calendar dates, in any format. false if this page is something else entirely — e.g. a blank ID-card cover with no date rows, a driving-school log, a signature-only page, or an unrelated document.
 3. dataModel: what's actually recorded per date on THIS page — "clock_times" if actual clock in/out times are shown in a day-per-row table/list (e.g. "8:00", "8am-5pm"), "hours_total" if only a total number of hours worked (and/or separate overtime hours) is shown per day with NO clock in/out times anywhere, "punch_log" if this is a phone app's chronological event-log screen instead of a table — individual timestamped clock in/out entries (often with seconds, e.g. "12-06-2026 06:29:54"), most-recent-first, one entry per punch rather than one row per day — "worker_roster" if this page is an attendance register/muster sheet covering ONE shared date, with MULTIPLE DIFFERENT NAMED WORKERS listed as separate rows (each their own scheduled shift, actual time in/out, signature) — the inverse layout of the other three, which are all one worker's own record across many dates — or "unclear" if you can't tell, it's mixed, or no rows are populated yet.
 4. year: the 4-digit calendar year this page's date rows belong to, ONLY if it's stated as part of the DOCUMENT'S OWN content — a title naming the claim/pay period (e.g. "Timesheet - Jan 2026"), a filename like "2026_01_timesheet.pdf", or a printed form field for the period being recorded. Do NOT use a scanner, fax, photocopier, or "received/printed on" transmission timestamp/date-stamp banner (these usually sit right at the very top or bottom edge of the page, often with a time down to the second, e.g. "12/08/2026 17:41:57") — that is when the PAGE WAS SCANNED, not the period the timesheet covers, and using it is a common, serious mistake. Do NOT infer it from handwritten day/month digits in the row data itself either, and do NOT guess — if no genuine document-content year label exists anywhere on the page, reply null.
+5. month: the calendar month (1-12) this page's date rows belong to, same source discipline as year above (a printed/typed title/header/filename naming the month — e.g. "Timesheet - Jan 2026" means month=1 — never a scan/transmission timestamp, never inferred from handwritten row digits, never guessed). This applies EVEN IF the page has no filled-in rows at all (a genuinely blank month template still has its own printed month header) — reply null only if no genuine month label exists anywhere on the page.
 
-Output ONLY a JSON object: {"context": string, "isTimesheet": boolean, "dataModel": "clock_times" | "hours_total" | "punch_log" | "worker_roster" | "unclear", "year": number | null}. No markdown fences, no other text.`;
+Output ONLY a JSON object: {"context": string, "isTimesheet": boolean, "dataModel": "clock_times" | "hours_total" | "punch_log" | "worker_roster" | "unclear", "year": number | null, "month": number | null}. No markdown fences, no other text.`;
     // 300 was enough for qwen/gemini (a real answer here is normally one short sentence + a few
     // fields) but xiaomi/mimo-v2.5 was observed spending its token budget on internal reasoning
     // before emitting any visible answer for this specific longer, multi-part prompt — even with
@@ -96,18 +97,21 @@ Output ONLY a JSON object: {"context": string, "isTimesheet": boolean, "dataMode
                 ? parsed.dataModel
                 : "unclear";
         const year = Number.isInteger(parsed.year) && parsed.year >= 2000 && parsed.year <= 2100 ? parsed.year : null;
+        const month = Number.isInteger(parsed.month) && parsed.month >= 1 && parsed.month <= 12 ? parsed.month : null;
         return {
             context: typeof parsed.context === "string" ? parsed.context : "",
             isTimesheet: parsed.isTimesheet !== false,
             dataModel,
             year,
+            month,
             cost,
         };
     } catch {
         // A malformed classification response shouldn't block the page from being scanned at all
-        // — fall back permissively (assume it IS a timesheet, data model unclear, year unknown)
-        // rather than silently dropping a page over a JSON parsing hiccup in this classification.
-        return { context: content.trim(), isTimesheet: true, dataModel: "unclear", year: null, cost };
+        // — fall back permissively (assume it IS a timesheet, data model unclear, year/month
+        // unknown) rather than silently dropping a page over a JSON parsing hiccup in this
+        // classification.
+        return { context: content.trim(), isTimesheet: true, dataModel: "unclear", year: null, month: null, cost };
     }
 }
 

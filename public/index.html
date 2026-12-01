@@ -2352,10 +2352,13 @@
     let openingFromUrlSync = false;
     // True whenever the currently-open claim does NOT belong to the logged-in caseworker (computed
     // fresh from the fetched claim's own userId in openHistoryDetail's claimOwnedByCurrentUser
-    // check) — hides "Save changes"/the case note/append controls. Independent of which list the
-    // claim was found through: your own claim is editable whether opened from your personal history
-    // list, the "All scans" cross-caseworker dashboard, or a shared ?claim= link; someone else's
-    // claim is read-only everywhere, same rule.
+    // check). Despite the name, this alone no longer fully determines read-only-ness for
+    // Save/notes/title — see enterHistoryDetailView's canEditSavedClaim, which also lets an admin
+    // through (server-enforced too, see updateClaimFields's allowAnyOwner). This flag's remaining,
+    // narrower job: gating canAppendToThisClaim (attaching new files/triggering new scans stays
+    // owner-only, admin or not). Independent of which list the claim was found through: your own
+    // claim is editable whether opened from your personal history list, the "All scans"
+    // cross-caseworker dashboard, or a shared ?claim= link.
     let viewingAsAdminReadOnly = false;
     // True only when the currently-open claim was reached via the ADMIN dashboard's "View" button
     // (openAdminScanDetail) — purely routes "Back" to the admin dashboard instead of the personal
@@ -5724,9 +5727,20 @@
         const MIN_REAL_ROWS_TO_TRUST_MONTH = 2;
         const rowCountByMonth = new Map();
         for (const d of dates) rowCountByMonth.set(d.slice(0, 7), (rowCountByMonth.get(d.slice(0, 7)) || 0) + 1);
-        const touchedMonths = [...rowCountByMonth.keys()]
-          .filter(monthKey => rowCountByMonth.get(monthKey) >= MIN_REAL_ROWS_TO_TRUST_MONTH)
-          .sort();
+        const rowBasedMonths = [...rowCountByMonth.keys()]
+          .filter(monthKey => rowCountByMonth.get(monthKey) >= MIN_REAL_ROWS_TO_TRUST_MONTH);
+        // A page can print its own month header (lib/jobs/timesheetJob.ts's resolvedYear/
+        // resolvedMonth, from extractPageContext's page-level read) even when it contributed ZERO
+        // rows at all — a genuinely blank monthly template still has a printed "November 2026"
+        // title, it just has nothing filled in underneath. The row-count check above has nothing to
+        // go on in that case (no rows exist to count), so it would otherwise never trust this month
+        // no matter how many blank pages state it — trusted directly here instead, no row-count
+        // threshold needed, since a page-level header is a genuine document-content signal on its
+        // own, not an OCR digit that could be misread the way a single stray ROW date could.
+        const headerStatedMonths = (currentPageReviews || [])
+          .filter(p => p.resolvedYear != null && p.resolvedMonth != null)
+          .map(p => `${p.resolvedYear}-${String(p.resolvedMonth).padStart(2, '0')}`);
+        const touchedMonths = [...new Set([...rowBasedMonths, ...headerStatedMonths])].sort();
 
         // Clamp against whichever single contract date IS given (the other end stays open) — the
         // calendar-month expansion above assumes the worker was employed the whole month, which
@@ -10129,19 +10143,25 @@
       // deliberately separate flags; see their own declarations).
       document.getElementById('backToFormBtn').style.display = viewedFromAdminDashboard ? 'none' : '';
       document.getElementById('backToAdminDashboardBtn').style.display = viewedFromAdminDashboard ? '' : 'none';
-      document.getElementById('saveHistoryChangesBtn').style.display = viewingAsAdminReadOnly ? 'none' : '';
+      // An admin can edit/save ANY claim, not just their own (server-side enforced too — see
+      // updateClaimFields's allowAnyOwner param) — deliberately narrower than canAppendToThisClaim
+      // below, which stays owner-only: editing/correcting already-scanned data is the ask here,
+      // not granting admins the ability to attach new files/trigger new scans on someone else's
+      // claim.
+      const canEditSavedClaim = !viewingAsAdminReadOnly || isCurrentUserAdmin;
+      document.getElementById('saveHistoryChangesBtn').style.display = canEditSavedClaim ? '' : 'none';
       document.getElementById('saveHistoryChangesStatus').textContent = '';
-      document.getElementById('caseNoteWrap').style.display = viewingAsAdminReadOnly ? 'none' : '';
+      document.getElementById('caseNoteWrap').style.display = canEditSavedClaim ? '' : 'none';
       const caseNoteInputEl = document.getElementById('caseNoteInput');
       caseNoteInputEl.value = group.notes || '';
-      caseNoteInputEl.disabled = viewingAsAdminReadOnly;
+      caseNoteInputEl.disabled = !canEditSavedClaim;
       // Restored BEFORE the timesheet section renders below — detectAndInsertMissingDays (called
       // from inside renderFinalResult) reads these fields live to decide which dates are "missing"
       // from the declared Claim period, and has nothing to work with if they're left blank on
       // reopen. See ensureClaim/parseClaimPeriod (server-side) for where these get persisted.
       document.getElementById('contractStartDate').value = group.claimStartDate || '';
       document.getElementById('contractEndDate').value = group.claimEndDate || '';
-      document.getElementById('claimTitleWrap').style.display = viewingAsAdminReadOnly ? 'none' : '';
+      document.getElementById('claimTitleWrap').style.display = canEditSavedClaim ? '' : 'none';
       document.getElementById('claimTitleDisplay').textContent = group.title ? `Case ID: ${group.title}` : 'No case ID set yet.';
       document.getElementById('titlePrefixRegenerateInput').value = '';
       document.getElementById('generateTitleStatus').textContent = '';
@@ -10530,7 +10550,7 @@
       }
     }
 
-    /** Opens a claim from the admin dashboard — same combined detail view as the personal history list, just read-only (see viewingAsAdminReadOnly). */
+    /** Opens a claim from the admin dashboard — same combined detail view as the personal history list; editable (Save/notes/title) whenever you own the claim OR are an admin, see canEditSavedClaim. */
     // Same real ownership check as every other path — a claim YOU scanned stays editable even
     // when found via the "All scans" cross-caseworker oversight list, not just your own personal
     // history list; only someone else's record is read-only here. fromAdminDashboard only routes
