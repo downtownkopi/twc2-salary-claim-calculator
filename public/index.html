@@ -436,6 +436,31 @@
       color: var(--muted);
     }
 
+    /* One row per selected file, each with its own optional reading note — see renderPerFileNotes.
+       Rendered inside the same .file-list container the plain "N file(s): ..." label used to be the
+       whole content of, for all 5 upload types. */
+    .per-file-note-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 4px;
+    }
+    .per-file-note-name {
+      flex: 0 0 auto;
+      max-width: 40%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .per-file-note-input {
+      flex: 1 1 auto;
+      font-size: 12px;
+      padding: 4px 6px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      font-family: inherit;
+    }
+
     button {
       background: var(--accent);
       color: white;
@@ -2229,6 +2254,45 @@
       }
     });
 
+    // One parallel array per upload type, index-aligned to that type's current FileList —
+    // index i holds whatever the caseworker typed as a reading note for file i specifically.
+    // Reset (one '' per file) whenever that input's own `change` event fires, same moment each
+    // type's existing file-list label already updates — see renderPerFileNotes below.
+    let pdfsFileNotes = [];
+    let bankStatementFileNotes = [];
+    let medicalBillsFileNotes = [];
+    let medicalCertificatesFileNotes = [];
+    let payslipsFileNotes = [];
+
+    // Renders "filename — [reading note input]" for each currently-selected file into `containerEl`
+    // (replacing whatever it held, same plain-text label every upload type's file-list div used to
+    // be the whole content of). `notesArray` is mutated in place as the reviewer types, read back
+    // at submit time to build that scan's `perFileHints` JSON (see each upload type's own submit
+    // handler) — distinct from the single global "Reading notes for this scan" textarea, which
+    // still applies to every file in the batch (see lib/ocr/visionClient.ts's combineHints for how
+    // the two get merged server-side, per page).
+    /** Renders each selected file's name next to its own optional per-file reading note input. */
+    function renderPerFileNotes(containerEl, files, notesArray) {
+      notesArray.length = files.length;
+      containerEl.innerHTML = [...files].map((f, i) => `
+        <div class="per-file-note-row">
+          <span class="per-file-note-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
+          <input type="text" class="per-file-note-input" data-index="${i}"
+                 placeholder="Reading note for this file only (optional)"
+                 value="${escapeHtml(notesArray[i] || '')}">
+        </div>`).join('');
+      containerEl.querySelectorAll('.per-file-note-input').forEach(input => {
+        input.addEventListener('input', () => { notesArray[Number(input.dataset.index)] = input.value; });
+      });
+    }
+
+    /** Builds the {fileIndex: note} JSON map a scan request sends as `perFileHints`, skipping empty notes. */
+    function buildPerFileHintsJson(notesArray) {
+      const map = {};
+      notesArray.forEach((note, i) => { if (note && note.trim()) map[i] = note.trim(); });
+      return Object.keys(map).length > 0 ? JSON.stringify(map) : null;
+    }
+
     const exportDocxBtn = document.getElementById('exportDocxBtn');
     const exportDocxStatusEl = document.getElementById('exportDocxStatus');
     const exportPdfBtn = document.getElementById('exportPdfBtn');
@@ -2455,10 +2519,9 @@
       });
     }
 
-    /** Updates the "N file(s): ..." label under the timesheet file input. */
+    /** Renders the selected timesheet file(s), each with its own optional reading note. */
     function updateFileListLabel() {
-      const names = Array.from(pdfsInput.files).map(f => f.name);
-      fileList.textContent = names.length ? `${names.length} file(s): ${names.join(', ')}` : '';
+      renderPerFileNotes(fileList, pdfsInput.files, pdfsFileNotes);
     }
 
     // Temporary kill switch — flip to false to skip every preview render entirely (no /api/preview
@@ -3115,6 +3178,8 @@
       // prompt from this job's very first scan attempt.
       const scanHintVal = document.getElementById('scanHint').value.trim();
       if (scanHintVal) formData.append('interpretationHint', scanHintVal);
+      const pdfsPerFileHints = buildPerFileHintsJson(pdfsFileNotes);
+      if (pdfsPerFileHints) formData.append('perFileHints', pdfsPerFileHints);
       // Year detection (runProcessJob) reads printed date headers off timesheet pages — with no
       // timesheet attached (a payslip-only claim) there's nothing for it to read at all, so it
       // always fails without this. Claim period start date is the first-choice source; the payslip
@@ -7316,7 +7381,7 @@
     /** Fetches and renders staging thumbnails for every page of the selected bank statement file(s). */
     async function refreshBankStatementPreview() {
       const files = [...bankStatementInput.files];
-      bankFileListEl.textContent = files.length === 0 ? '' : files.map(f => f.name).join(', ');
+      renderPerFileNotes(bankFileListEl, files, bankStatementFileNotes);
       bankStatementRotations = {};
       excludedBankStatementPages = new Set();
       bankStatementPreviewPages = [];
@@ -7831,7 +7896,8 @@
         return;
       }
       if (viewingHistoryRecord) {
-        await appendFilesToCurrentClaim('bank_statement', '/api/bank-statement', input.files, statusEl, btn, input);
+        const bankAppendHint = document.getElementById('scanHint').value.trim();
+        await appendFilesToCurrentClaim('bank_statement', '/api/bank-statement', input.files, statusEl, btn, input, bankAppendHint ? { interpretationHint: bankAppendHint } : undefined);
         return;
       }
       const batchId = bankStatementFileBatches.push([...input.files]) - 1;
@@ -7918,6 +7984,12 @@
       for (const f of files) formData.append('statements', f);
       formData.append('rotations', JSON.stringify(bankStatementRotations));
       formData.append('excludedPages', JSON.stringify([...excludedBankStatementPages]));
+      // Same global + per-file reading-note support the timesheet submit already had — previously
+      // missing entirely for this type (a typed note here silently did nothing).
+      const bankScanHintVal = document.getElementById('scanHint').value.trim();
+      if (bankScanHintVal) formData.append('interpretationHint', bankScanHintVal);
+      const bankPerFileHints = buildPerFileHintsJson(bankStatementFileNotes);
+      if (bankPerFileHints) formData.append('perFileHints', bankPerFileHints);
 
       try {
         const res = await fetch('/api/bank-statement', { method: 'POST', body: formData });
@@ -7987,7 +8059,7 @@
     /** Fetches and renders staging thumbnails for every page of the selected medical bill file(s). */
     async function refreshMedicalBillsPreview() {
       const files = [...medicalBillsInput.files];
-      medicalBillsFileListEl.textContent = files.length === 0 ? '' : files.map(f => f.name).join(', ');
+      renderPerFileNotes(medicalBillsFileListEl, files, medicalBillsFileNotes);
       medicalBillsRotations = {};
       excludedMedicalBillsPages = new Set();
       medicalBillsPreviewPages = [];
@@ -8338,7 +8410,8 @@
         return;
       }
       if (viewingHistoryRecord) {
-        await appendFilesToCurrentClaim('medical_bills', '/api/medical-bills', input.files, statusEl, btn, input);
+        const medicalBillsAppendHint = document.getElementById('scanHint').value.trim();
+        await appendFilesToCurrentClaim('medical_bills', '/api/medical-bills', input.files, statusEl, btn, input, medicalBillsAppendHint ? { interpretationHint: medicalBillsAppendHint } : undefined);
         return;
       }
       const batchId = medicalBillsFileBatches.push([...input.files]) - 1;
@@ -8453,6 +8526,12 @@
       for (const f of files) formData.append('medicalBills', f);
       formData.append('rotations', JSON.stringify(medicalBillsRotations));
       formData.append('excludedPages', JSON.stringify([...excludedMedicalBillsPages]));
+      // Same global + per-file reading-note support the timesheet submit already had — previously
+      // missing entirely for this type (a typed note here silently did nothing).
+      const medicalBillsScanHintVal = document.getElementById('scanHint').value.trim();
+      if (medicalBillsScanHintVal) formData.append('interpretationHint', medicalBillsScanHintVal);
+      const medicalBillsPerFileHints = buildPerFileHintsJson(medicalBillsFileNotes);
+      if (medicalBillsPerFileHints) formData.append('perFileHints', medicalBillsPerFileHints);
 
       try {
         const res = await fetch('/api/medical-bills', { method: 'POST', body: formData });
@@ -8516,7 +8595,7 @@
     /** Fetches and renders staging thumbnails for every page of the selected medical certificate file(s). */
     async function refreshMedicalCertificatesPreview() {
       const files = [...medicalCertificatesInput.files];
-      medicalCertificatesFileListEl.textContent = files.length === 0 ? '' : files.map(f => f.name).join(', ');
+      renderPerFileNotes(medicalCertificatesFileListEl, files, medicalCertificatesFileNotes);
       medicalCertificatesRotations = {};
       excludedMedicalCertificatesPages = new Set();
       medicalCertificatesPreviewPages = [];
@@ -8875,7 +8954,8 @@
         return;
       }
       if (viewingHistoryRecord) {
-        await appendFilesToCurrentClaim('medical_certificates', '/api/medical-certificates', input.files, statusEl, btn, input);
+        const medicalCertificatesAppendHint = document.getElementById('scanHint').value.trim();
+        await appendFilesToCurrentClaim('medical_certificates', '/api/medical-certificates', input.files, statusEl, btn, input, medicalCertificatesAppendHint ? { interpretationHint: medicalCertificatesAppendHint } : undefined);
         return;
       }
       const batchId = medicalCertificatesFileBatches.push([...input.files]) - 1;
@@ -8957,6 +9037,12 @@
       for (const f of files) formData.append('medicalCertificates', f);
       formData.append('rotations', JSON.stringify(medicalCertificatesRotations));
       formData.append('excludedPages', JSON.stringify([...excludedMedicalCertificatesPages]));
+      // Same global + per-file reading-note support the timesheet submit already had — previously
+      // missing entirely for this type (a typed note here silently did nothing).
+      const medicalCertificatesScanHintVal = document.getElementById('scanHint').value.trim();
+      if (medicalCertificatesScanHintVal) formData.append('interpretationHint', medicalCertificatesScanHintVal);
+      const medicalCertificatesPerFileHints = buildPerFileHintsJson(medicalCertificatesFileNotes);
+      if (medicalCertificatesPerFileHints) formData.append('perFileHints', medicalCertificatesPerFileHints);
 
       try {
         const res = await fetch('/api/medical-certificates', { method: 'POST', body: formData });
@@ -9019,7 +9105,7 @@
     /** Fetches and renders staging thumbnails for every page of the selected payslip file(s). */
     async function refreshPayslipsPreview() {
       const files = [...payslipsInput.files];
-      payslipsFileListEl.textContent = files.length === 0 ? '' : files.map(f => f.name).join(', ');
+      renderPerFileNotes(payslipsFileListEl, files, payslipsFileNotes);
       payslipsRotations = {};
       excludedPayslipsPages = new Set();
       payslipsPreviewPages = [];
@@ -9806,7 +9892,8 @@
         return;
       }
       if (viewingHistoryRecord) {
-        await appendFilesToCurrentClaim('payslips', '/api/payslips', input.files, statusEl, btn, input);
+        const payslipsAppendHint = document.getElementById('scanHint').value.trim();
+        await appendFilesToCurrentClaim('payslips', '/api/payslips', input.files, statusEl, btn, input, payslipsAppendHint ? { interpretationHint: payslipsAppendHint } : undefined);
         return;
       }
       const batchId = payslipsFileBatches.push([...input.files]) - 1;
@@ -9892,6 +9979,12 @@
       for (const f of files) formData.append('payslips', f);
       formData.append('rotations', JSON.stringify(payslipsRotations));
       formData.append('excludedPages', JSON.stringify([...excludedPayslipsPages]));
+      // Same global + per-file reading-note support the timesheet submit already had — previously
+      // missing entirely for this type (a typed note here silently did nothing).
+      const payslipsScanHintVal = document.getElementById('scanHint').value.trim();
+      if (payslipsScanHintVal) formData.append('interpretationHint', payslipsScanHintVal);
+      const payslipsPerFileHints = buildPerFileHintsJson(payslipsFileNotes);
+      if (payslipsPerFileHints) formData.append('perFileHints', payslipsPerFileHints);
 
       try {
         const res = await fetch('/api/payslips', { method: 'POST', body: formData });

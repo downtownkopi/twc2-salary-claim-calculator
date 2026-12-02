@@ -487,3 +487,26 @@ export function withRescanHint(prompt: string, hint?: string): string {
     if (!hint || !hint.trim()) return prompt;
     return `${prompt}\n\nIMPORTANT — before rescanning, a caseworker reviewing this page left the following note on what to look out for: "${hint.trim()}". Apply this when reading the page.`;
 }
+
+// Combines the one claim-wide "Reading notes for this scan" textarea (public/index.html's
+// scanHint — applies identically to every file in the batch) with a note attached to one SPECIFIC
+// uploaded file (public/index.html's per-file note inputs, rendered next to each filename once
+// selected). Needed because a single global note describing per-file differences (e.g. "file A
+// uses column convention X, file B uses Y") doesn't actually work — the model never sees filenames
+// at all, only raw image pixels, so it has no way to know which section of a filename-sectioned
+// note applies to the page it's currently looking at. Labeled distinctly (GENERAL vs
+// FILE-SPECIFIC) so the model doesn't conflate a claim-wide convention with a one-document quirk.
+/**
+ * Combines a claim-wide global reading note with a note specific to one uploaded file, labeling
+ * each distinctly so the model doesn't conflate the two. Returns `undefined` if neither is set.
+ *
+ * @param globalHint - The claim-wide "Reading notes for this scan" text, if any.
+ * @param perFileHint - A note attached to this specific file only, if any.
+ */
+export function combineHints(globalHint?: string, perFileHint?: string): string | undefined {
+    const parts = [
+        globalHint && globalHint.trim() ? `GENERAL note for this whole claim: "${globalHint.trim()}"` : null,
+        perFileHint && perFileHint.trim() ? `FILE-SPECIFIC note for THIS exact document only: "${perFileHint.trim()}"` : null,
+    ].filter((p): p is string => p !== null);
+    return parts.length > 0 ? parts.join("\n\n") : undefined;
+}

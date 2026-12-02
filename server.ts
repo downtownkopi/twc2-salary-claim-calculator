@@ -232,6 +232,37 @@ function parseClaimPeriod(req: express.Request): { claimStartDate?: string; clai
     };
 }
 
+// A note attached to one SPECIFIC uploaded file (public/index.html's per-file note inputs,
+// rendered next to each filename once selected) — sent as a JSON object keyed by that file's
+// 0-indexed position in the upload, e.g. {"0": "column 2 is a scheduled end, not the real
+// clock-out", "2": "this one's handwritten in Bengali"}. Distinct from interpretationHint, which
+// applies identically to every file in the batch — see lib/ocr/visionClient.ts's combineHints for
+// how the two get merged per page. Malformed/oversized input is treated as "none sent" rather than
+// an error — a caseworker typing something odd into an optional per-file note shouldn't block the
+// whole scan.
+function parsePerFileHints(req: express.Request): Record<number, string> | undefined {
+    const raw = req.body?.perFileHints;
+    if (typeof raw !== "string" || !raw.trim()) return undefined;
+    // A caseworker could in principle paste something huge into a note field — cap combined length
+    // defensively, same spirit as this app's existing body-size limits elsewhere, rather than
+    // trusting the client to have enforced it.
+    if (raw.length > 20000) return undefined;
+    try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+        const result: Record<number, string> = {};
+        for (const [key, value] of Object.entries(parsed)) {
+            const index = Number(key);
+            if (!Number.isInteger(index) || index < 0) continue;
+            if (typeof value !== "string" || !value.trim()) continue;
+            result[index] = value.trim();
+        }
+        return Object.keys(result).length > 0 ? result : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
 app.post(
     "/api/process",
     upload.fields([
@@ -308,6 +339,7 @@ app.post(
         // agentic loop flagged across several pages of the same document. See runProcessJob's
         // interpretationHint param comment.
         const interpretationHint = typeof req.body.interpretationHint === "string" && req.body.interpretationHint.trim() ? req.body.interpretationHint.trim() : undefined;
+        const perFileHints = parsePerFileHints(req);
 
         // See runProcessJob's claimStartDate/claimEndDate param comments for why this must reach
         // the server rather than being enforced client-side only (and parseClaimPeriod's own
@@ -344,7 +376,7 @@ app.post(
         // until a concurrency slot is free, so peak memory/CPU stays bounded to MAX_CONCURRENT_JOBS
         // regardless of how many caseworkers upload at the same moment.
         acquireJobSlot()
-            .then(() => runProcessJob(jobId, claimId, undefined, files, ipaFile, rotations, excludedPages, excludedIpaPages, standardBreakHours, fallbackYear, controller.signal, interpretationHint, claimStartDate, claimEndDate))
+            .then(() => runProcessJob(jobId, claimId, undefined, files, ipaFile, rotations, excludedPages, excludedIpaPages, standardBreakHours, fallbackYear, controller.signal, interpretationHint, claimStartDate, claimEndDate, perFileHints))
             .catch(e => {
                 const job = processJobs.get(jobId);
                 if (job && job.status === "running") { job.status = "error"; job.error = e.message; }
@@ -438,6 +470,7 @@ app.post(
         }
         // Same single-page "Rescan" popup hint as /api/process — see that route's comment.
         const interpretationHint = typeof req.body.interpretationHint === "string" && req.body.interpretationHint.trim() ? req.body.interpretationHint.trim() : undefined;
+        const perFileHints = parsePerFileHints(req);
 
         const jobId = randomUUID();
         const claimId = resolveClaimId(req);
@@ -449,7 +482,7 @@ app.post(
         ensureClaim(claimId, authedUser.id, authedUser.fullname, authedUser.email, undefined, parseTitlePrefix(req), claimStartDate, claimEndDate);
         bankJobs.set(jobId, { status: "running", pages: [], result: null, error: null, userId: authedUser.id, userFullname: authedUser.fullname, userEmail: authedUser.email });
         acquireJobSlot()
-            .then(() => runBankStatementJob(jobId, claimId, undefined, files, rotations, excludedPages, interpretationHint))
+            .then(() => runBankStatementJob(jobId, claimId, undefined, files, rotations, excludedPages, interpretationHint, perFileHints))
             .catch(e => {
                 const job = bankJobs.get(jobId);
                 if (job) { job.status = "error"; job.error = e.message; }
@@ -515,6 +548,7 @@ app.post(
         }
         // Same single-page "Rescan" popup hint as /api/process — see that route's comment.
         const interpretationHint = typeof req.body.interpretationHint === "string" && req.body.interpretationHint.trim() ? req.body.interpretationHint.trim() : undefined;
+        const perFileHints = parsePerFileHints(req);
 
         const jobId = randomUUID();
         const claimId = resolveClaimId(req);
@@ -526,7 +560,7 @@ app.post(
         ensureClaim(claimId, authedUser.id, authedUser.fullname, authedUser.email, undefined, parseTitlePrefix(req), claimStartDate, claimEndDate);
         medicalJobs.set(jobId, { status: "running", pages: [], result: null, error: null, userId: authedUser.id, userFullname: authedUser.fullname, userEmail: authedUser.email });
         acquireJobSlot()
-            .then(() => runMedicalBillsJob(jobId, claimId, undefined, files, rotations, excludedPages, interpretationHint))
+            .then(() => runMedicalBillsJob(jobId, claimId, undefined, files, rotations, excludedPages, interpretationHint, perFileHints))
             .catch(e => {
                 const job = medicalJobs.get(jobId);
                 if (job) { job.status = "error"; job.error = e.message; }
@@ -585,6 +619,7 @@ app.post(
         }
         // Same single-page "Rescan" popup hint as /api/process — see that route's comment.
         const interpretationHint = typeof req.body.interpretationHint === "string" && req.body.interpretationHint.trim() ? req.body.interpretationHint.trim() : undefined;
+        const perFileHints = parsePerFileHints(req);
 
         const jobId = randomUUID();
         const claimId = resolveClaimId(req);
@@ -596,7 +631,7 @@ app.post(
         ensureClaim(claimId, authedUser.id, authedUser.fullname, authedUser.email, undefined, parseTitlePrefix(req), claimStartDate, claimEndDate);
         medicalCertJobs.set(jobId, { status: "running", pages: [], result: null, error: null, userId: authedUser.id, userFullname: authedUser.fullname, userEmail: authedUser.email });
         acquireJobSlot()
-            .then(() => runMedicalCertificateJob(jobId, claimId, undefined, files, rotations, excludedPages, interpretationHint))
+            .then(() => runMedicalCertificateJob(jobId, claimId, undefined, files, rotations, excludedPages, interpretationHint, perFileHints))
             .catch(e => {
                 const job = medicalCertJobs.get(jobId);
                 if (job) { job.status = "error"; job.error = e.message; }
@@ -655,6 +690,7 @@ app.post(
         }
         // Same single-page "Rescan" popup hint as /api/process — see that route's comment.
         const interpretationHint = typeof req.body.interpretationHint === "string" && req.body.interpretationHint.trim() ? req.body.interpretationHint.trim() : undefined;
+        const perFileHints = parsePerFileHints(req);
 
         const jobId = randomUUID();
         const claimId = resolveClaimId(req);
@@ -666,7 +702,7 @@ app.post(
         ensureClaim(claimId, authedUser.id, authedUser.fullname, authedUser.email, undefined, parseTitlePrefix(req), claimStartDate, claimEndDate);
         payslipJobs.set(jobId, { status: "running", pages: [], result: null, error: null, userId: authedUser.id, userFullname: authedUser.fullname, userEmail: authedUser.email });
         acquireJobSlot()
-            .then(() => runPayslipJob(jobId, claimId, undefined, files, rotations, excludedPages, interpretationHint))
+            .then(() => runPayslipJob(jobId, claimId, undefined, files, rotations, excludedPages, interpretationHint, perFileHints))
             .catch(e => {
                 const job = payslipJobs.get(jobId);
                 if (job) { job.status = "error"; job.error = e.message; }
@@ -943,6 +979,7 @@ app.post(
             // ignore — fall through with no exclusions applied
         }
         const interpretationHint = typeof req.body.interpretationHint === "string" && req.body.interpretationHint.trim() ? req.body.interpretationHint.trim() : undefined;
+        const perFileHints = parsePerFileHints(req);
 
         const jobId = randomUUID();
         const claimId = groupId;
@@ -980,7 +1017,7 @@ app.post(
                 userId: authedUser.id, userFullname: authedUser.fullname, userEmail: authedUser.email,
             });
             acquireJobSlot()
-                .then(() => runProcessJob(jobId, claimId, appendToScanId, files, undefined, timesheetRotations, excludedPages, new Set(), standardBreakHours, fallbackYear, controller.signal, interpretationHint, claimStartDate, claimEndDate))
+                .then(() => runProcessJob(jobId, claimId, appendToScanId, files, undefined, timesheetRotations, excludedPages, new Set(), standardBreakHours, fallbackYear, controller.signal, interpretationHint, claimStartDate, claimEndDate, perFileHints))
                 .catch(e => { const job = processJobs.get(jobId); if (job && job.status === "running") { job.status = "error"; job.error = e.message; } })
                 .finally(() => { releaseJobSlot(); scheduleJobCleanup(jobId); });
             return res.json({ jobId });
@@ -989,25 +1026,25 @@ app.post(
         if (scanType === "bank_statement") {
             bankJobs.set(jobId, { status: "running", pages: [], result: null, error: null, userId: authedUser.id, userFullname: authedUser.fullname, userEmail: authedUser.email });
             acquireJobSlot()
-                .then(() => runBankStatementJob(jobId, claimId, appendToScanId, files, rotations, excludedPages, interpretationHint))
+                .then(() => runBankStatementJob(jobId, claimId, appendToScanId, files, rotations, excludedPages, interpretationHint, perFileHints))
                 .catch(e => { const job = bankJobs.get(jobId); if (job) { job.status = "error"; job.error = e.message; } })
                 .finally(() => { releaseJobSlot(); scheduleBankJobCleanup(jobId); });
         } else if (scanType === "medical_bills") {
             medicalJobs.set(jobId, { status: "running", pages: [], result: null, error: null, userId: authedUser.id, userFullname: authedUser.fullname, userEmail: authedUser.email });
             acquireJobSlot()
-                .then(() => runMedicalBillsJob(jobId, claimId, appendToScanId, files, rotations, excludedPages, interpretationHint))
+                .then(() => runMedicalBillsJob(jobId, claimId, appendToScanId, files, rotations, excludedPages, interpretationHint, perFileHints))
                 .catch(e => { const job = medicalJobs.get(jobId); if (job) { job.status = "error"; job.error = e.message; } })
                 .finally(() => { releaseJobSlot(); scheduleMedicalJobCleanup(jobId); });
         } else if (scanType === "medical_certificates") {
             medicalCertJobs.set(jobId, { status: "running", pages: [], result: null, error: null, userId: authedUser.id, userFullname: authedUser.fullname, userEmail: authedUser.email });
             acquireJobSlot()
-                .then(() => runMedicalCertificateJob(jobId, claimId, appendToScanId, files, rotations, excludedPages, interpretationHint))
+                .then(() => runMedicalCertificateJob(jobId, claimId, appendToScanId, files, rotations, excludedPages, interpretationHint, perFileHints))
                 .catch(e => { const job = medicalCertJobs.get(jobId); if (job) { job.status = "error"; job.error = e.message; } })
                 .finally(() => { releaseJobSlot(); scheduleMedicalCertJobCleanup(jobId); });
         } else {
             payslipJobs.set(jobId, { status: "running", pages: [], result: null, error: null, userId: authedUser.id, userFullname: authedUser.fullname, userEmail: authedUser.email });
             acquireJobSlot()
-                .then(() => runPayslipJob(jobId, claimId, appendToScanId, files, rotations, excludedPages, interpretationHint))
+                .then(() => runPayslipJob(jobId, claimId, appendToScanId, files, rotations, excludedPages, interpretationHint, perFileHints))
                 .catch(e => { const job = payslipJobs.get(jobId); if (job) { job.status = "error"; job.error = e.message; } })
                 .finally(() => { releaseJobSlot(); schedulePayslipJobCleanup(jobId); });
         }

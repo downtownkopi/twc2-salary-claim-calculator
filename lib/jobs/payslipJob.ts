@@ -1,5 +1,5 @@
 import * as path from "path";
-import { resizeForDisplay, rotateImage, type PagedImages } from "../ocr";
+import { resizeForDisplay, rotateImage, combineHints, type PagedImages } from "../ocr";
 import { extractPayslipEntries, mergePayslipEntries, periodRange, type PayslipEntry } from "../payslips";
 import { persistScan, appendScanPages } from "../history";
 import {
@@ -83,7 +83,11 @@ export async function runPayslipJob(
     files: Express.Multer.File[],
     rotations: Record<string, number>,
     excludedPages: Set<string>,
-    interpretationHint?: string
+    interpretationHint?: string,
+    // A note attached to one SPECIFIC uploaded file (public/index.html's per-file note inputs),
+    // keyed by that file's 0-indexed position in `files` — see lib/ocr/visionClient.ts's
+    // combineHints for how it's merged with the claim-wide interpretationHint above.
+    perFileHints?: Record<number, string>
 ) {
     const job = payslipJobs.get(jobId);
     if (!job) return;
@@ -138,7 +142,7 @@ export async function runPayslipJob(
 
             const page: PayslipPageResult = { source, image: await resizeForDisplay(pageImage, 1400), fileIndex: fi, pageIndex: pi, entries: [] };
             const results = await runSequentially(
-                SCAN_TEMPERATURES.map(({ temperature, seed }) => () => extractPayslipEntries(pageImage, temperature, seed, interpretationHint))
+                SCAN_TEMPERATURES.map(({ temperature, seed }) => () => extractPayslipEntries(pageImage, temperature, seed, combineHints(interpretationHint, perFileHints?.[fi])))
             );
             const attempts: PayslipEntry[][] = [];
             let failedCount = 0;

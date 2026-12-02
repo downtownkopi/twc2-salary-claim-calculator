@@ -9,6 +9,7 @@ import {
     rotateImage,
     PRIMARY_VISION_MODEL,
     FALLBACK_VISION_MODEL,
+    combineHints,
     type PageDataModel,
     type PagedImages,
 } from "../ocr";
@@ -196,7 +197,13 @@ export async function runProcessJob(
     // reviewRows/scanOutput/pageReviews, so there is no code path where a date outside the declared
     // claim period can appear on the right-hand review table — see the filter below.
     claimStartDate?: string,
-    claimEndDate?: string
+    claimEndDate?: string,
+    // A note attached to one SPECIFIC uploaded file (public/index.html's per-file note inputs),
+    // keyed by that file's 0-indexed position in `files` — distinct from `interpretationHint`
+    // (applies identically to every file in the batch). Combined per-page via
+    // lib/ocr/visionClient.ts's combineHints, looked up by each page's own `fi` (file index,
+    // already in scope at every prompt-building call site below).
+    perFileHints?: Record<number, string>
 ): Promise<void> {
     const startedAt = Date.now();
 
@@ -959,7 +966,7 @@ export async function runProcessJob(
 
                     const runAttempt = (idx: number) => {
                         const { temperature, seed } = SCAN_TEMPERATURES[idx];
-                        return runAgentLoop(pageImage, source, idx, temperature, seed, targetWorker, onEvent, onCost, signal, 8, modelForThisPage, interpretationHint, resolveFallbackMonthForPage(source));
+                        return runAgentLoop(pageImage, source, idx, temperature, seed, targetWorker, onEvent, onCost, signal, 8, modelForThisPage, combineHints(interpretationHint, perFileHints?.[fi]), resolveFallbackMonthForPage(source));
                     };
 
                     // Run the first two attempts, then check whether they already agree — both the
@@ -1118,7 +1125,7 @@ export async function runProcessJob(
                                 // bands/cropped) — only runs on a page that's already come back empty,
                                 // so the extra cost is bounded to the failure case.
                                 try {
-                                    const fb = await runAgentLoop(pageImage, `${source} fallback`, 0, 0, 42, targetWorker, onEvent, onCost, signal, 8, FALLBACK_VISION_MODEL, interpretationHint, resolveFallbackMonthForPage(source));
+                                    const fb = await runAgentLoop(pageImage, `${source} fallback`, 0, 0, 42, targetWorker, onEvent, onCost, signal, 8, FALLBACK_VISION_MODEL, combineHints(interpretationHint, perFileHints?.[fi]), resolveFallbackMonthForPage(source));
                                     if (fb.shapeFamily === "one_worker_many_dates" && fb.rows.length > 0) {
                                         attempts = [fb.rows];
                                         usedFallbackRecovery = true;
@@ -1155,7 +1162,7 @@ export async function runProcessJob(
                                 warnings.push({ source, reason: `this file switched to the fallback model (${FALLBACK_VISION_MODEL}) after an earlier page's primary-model attempts came back empty, but even the fallback model's own voted attempts extracted zero worker rows for this page — likely genuinely illegible; please check the source PDF directly`, category: "scan_quality" });
                             } else {
                                 try {
-                                    const fb = await runAgentLoop(pageImage, `${source} fallback`, 0, 0, 42, targetWorker, onEvent, onCost, signal, 8, FALLBACK_VISION_MODEL, interpretationHint, resolveFallbackMonthForPage(source));
+                                    const fb = await runAgentLoop(pageImage, `${source} fallback`, 0, 0, 42, targetWorker, onEvent, onCost, signal, 8, FALLBACK_VISION_MODEL, combineHints(interpretationHint, perFileHints?.[fi]), resolveFallbackMonthForPage(source));
                                     if (fb.shapeFamily === "one_date_many_workers" && fb.rows.workers.length > 0) {
                                         attempts = [fb.rows];
                                         warnings.push({ source, reason: `primary model (${timesheetModel}) extracted zero worker rows for this page; recovered rows using the fallback model (${FALLBACK_VISION_MODEL}) instead — this reading is not independently voted, please double-check against the source PDF`, category: "scan_quality" });
@@ -1188,7 +1195,7 @@ export async function runProcessJob(
                         warnings.push({ source, reason: `this file switched to the fallback model (${FALLBACK_VISION_MODEL}) after an earlier page's primary-model attempts came back empty, but even the fallback model's own voted attempts extracted zero worker rows for this page — likely genuinely illegible; please check the source PDF directly`, category: "scan_quality" });
                     } else if (primaryEmptyGrid) {
                         try {
-                            const fb = await runAgentLoop(pageImage, `${source} fallback`, 0, 0, 42, targetWorker, onEvent, onCost, signal, 8, FALLBACK_VISION_MODEL, interpretationHint, resolveFallbackMonthForPage(source));
+                            const fb = await runAgentLoop(pageImage, `${source} fallback`, 0, 0, 42, targetWorker, onEvent, onCost, signal, 8, FALLBACK_VISION_MODEL, combineHints(interpretationHint, perFileHints?.[fi]), resolveFallbackMonthForPage(source));
                             if (fb.shapeFamily === "many_workers_many_dates" && fb.rows.workers.length > 0) {
                                 attempts = [fb.rows];
                                 warnings.push({ source, reason: `primary model (${timesheetModel}) extracted zero worker rows for this page; recovered rows using the fallback model (${FALLBACK_VISION_MODEL}) instead — this reading is not independently voted, please double-check against the source PDF`, category: "scan_quality" });
@@ -1344,7 +1351,7 @@ export async function runProcessJob(
                     return;
                 }
 
-                const prompt = buildPrompt(pageYear, pageContext, dataModel, interpretationHint, resolveFallbackMonthForPage(source));
+                const prompt = buildPrompt(pageYear, pageContext, dataModel, combineHints(interpretationHint, perFileHints?.[fi]), resolveFallbackMonthForPage(source));
 
                 const bands = await cropIntoBands(pageImage, BANDS_PER_PAGE);
 

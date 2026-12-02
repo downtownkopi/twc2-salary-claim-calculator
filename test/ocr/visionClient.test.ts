@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { extractJsonBlock } from "../../lib/ocr/visionClient";
+import { extractJsonBlock, combineHints } from "../../lib/ocr/visionClient";
 
 describe("extractJsonBlock", () => {
     it("strips a ```json fenced block", () => {
@@ -35,5 +35,38 @@ describe("extractJsonBlock", () => {
     it("returns the text unchanged when no bracket can be found at all", () => {
         const text = "I could not read this page.";
         expect(extractJsonBlock(text)).toBe(text);
+    });
+});
+
+describe("combineHints", () => {
+    it("combines both when global and per-file hints are both set", () => {
+        const result = combineHints("rest day is Sunday", "column 2 is a scheduled end, not the real clock-out");
+        expect(result).toContain("GENERAL note for this whole claim");
+        expect(result).toContain("rest day is Sunday");
+        expect(result).toContain("FILE-SPECIFIC note for THIS exact document only");
+        expect(result).toContain("column 2 is a scheduled end, not the real clock-out");
+    });
+
+    it("returns only the global hint when no per-file hint is set", () => {
+        const result = combineHints("rest day is Sunday", undefined);
+        expect(result).toContain("GENERAL note for this whole claim");
+        expect(result).toContain("rest day is Sunday");
+        expect(result).not.toContain("FILE-SPECIFIC");
+    });
+
+    it("returns only the per-file hint when no global hint is set", () => {
+        const result = combineHints(undefined, "handwritten in Bengali");
+        expect(result).not.toContain("GENERAL");
+        expect(result).toContain("FILE-SPECIFIC note for THIS exact document only");
+        expect(result).toContain("handwritten in Bengali");
+    });
+
+    it("returns undefined when neither hint is set", () => {
+        expect(combineHints(undefined, undefined)).toBeUndefined();
+    });
+
+    it("treats a blank/whitespace-only hint the same as unset", () => {
+        expect(combineHints("   ", "")).toBeUndefined();
+        expect(combineHints("real note", "   ")).not.toContain("FILE-SPECIFIC");
     });
 });

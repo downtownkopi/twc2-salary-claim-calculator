@@ -1,5 +1,5 @@
 import * as path from "path";
-import { resizeForDisplay, rotateImage, type PagedImages } from "../ocr";
+import { resizeForDisplay, rotateImage, combineHints, type PagedImages } from "../ocr";
 import { extractMatchingTransactions, mergeTransactionAttempts, type BankTransaction } from "../bankstatement";
 import { persistScan, appendScanPages } from "../history";
 import {
@@ -92,7 +92,11 @@ export async function runBankStatementJob(
     files: Express.Multer.File[],
     rotations: Record<string, number>,
     excludedPages: Set<string>,
-    interpretationHint?: string
+    interpretationHint?: string,
+    // A note attached to one SPECIFIC uploaded file (public/index.html's per-file note inputs),
+    // keyed by that file's 0-indexed position in `files` — see lib/ocr/visionClient.ts's
+    // combineHints for how it's merged with the claim-wide interpretationHint above.
+    perFileHints?: Record<number, string>
 ) {
     const job = bankJobs.get(jobId);
     if (!job) return;
@@ -159,7 +163,7 @@ export async function runBankStatementJob(
             // deterministic attempt skipped 2 of 3 real payments on a page, understating what the
             // worker was actually paid). mergeTransactionAttempts unions whatever each attempt caught.
             const results = await runSequentially(
-                SCAN_TEMPERATURES.map(({ temperature, seed }) => () => extractMatchingTransactions(pageImage, temperature, seed, interpretationHint))
+                SCAN_TEMPERATURES.map(({ temperature, seed }) => () => extractMatchingTransactions(pageImage, temperature, seed, combineHints(interpretationHint, perFileHints?.[fi])))
             );
             const attempts: BankTransaction[][] = [];
             let failedCount = 0;
