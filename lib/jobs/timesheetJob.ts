@@ -449,6 +449,26 @@ export async function runProcessJob(
         }
     }
 
+    // A single unambiguous month from the declared claim period, used ONLY as the fallback-of-
+    // last-resort for a page with no month information of its own anywhere (see
+    // resolveFallbackMonthForPage below) — e.g. "1/11/2026 - 30/11/2026" resolves to 11, but a
+    // multi-month period (e.g. spanning October AND November) resolves to null here, since there's
+    // no single month left to safely guess for an undated page in that case.
+    const claimPeriodSingleMonth =
+        claimStartDate && claimEndDate && claimStartDate.slice(0, 7) === claimEndDate.slice(0, 7)
+            ? Number(claimStartDate.slice(5, 7))
+            : null;
+    // The per-row scan prompts (buildPrompt/runAgentLoop) need SOME month for every row they emit
+    // — unlike year, there's no null escape hatch in the output schema, so a page that genuinely
+    // has no month information anywhere (e.g. a bare day-numbers-only punch card) otherwise forces
+    // the model into an uninformed guess (observed defaulting to January). Prefers this page's own
+    // resolved header month; falls back to the declared claim period only when that period is
+    // itself unambiguous (a single calendar month) — passed to every scan prompt as a last-resort
+    // anchor, never a license to override real information actually visible on the page.
+    function resolveFallbackMonthForPage(source: string): number | undefined {
+        return resolvedMonthBySource.get(source) ?? claimPeriodSingleMonth ?? undefined;
+    }
+
     // No timesheet page had a usable date header — before giving up, try the IPA letter's own Work
     // Permit validity dates (lib/ipa.ts's wpValidityStart/wpValidityEnd). Unlike a timesheet, the
     // IPA is mandatory on every single request (server.ts), so this is the one date source that's
@@ -939,7 +959,7 @@ export async function runProcessJob(
 
                     const runAttempt = (idx: number) => {
                         const { temperature, seed } = SCAN_TEMPERATURES[idx];
-                        return runAgentLoop(pageImage, source, idx, temperature, seed, targetWorker, onEvent, onCost, signal, 8, modelForThisPage, interpretationHint);
+                        return runAgentLoop(pageImage, source, idx, temperature, seed, targetWorker, onEvent, onCost, signal, 8, modelForThisPage, interpretationHint, resolveFallbackMonthForPage(source));
                     };
 
                     // Run the first two attempts, then check whether they already agree — both the
@@ -1098,7 +1118,7 @@ export async function runProcessJob(
                                 // bands/cropped) — only runs on a page that's already come back empty,
                                 // so the extra cost is bounded to the failure case.
                                 try {
-                                    const fb = await runAgentLoop(pageImage, `${source} fallback`, 0, 0, 42, targetWorker, onEvent, onCost, signal, 8, FALLBACK_VISION_MODEL, interpretationHint);
+                                    const fb = await runAgentLoop(pageImage, `${source} fallback`, 0, 0, 42, targetWorker, onEvent, onCost, signal, 8, FALLBACK_VISION_MODEL, interpretationHint, resolveFallbackMonthForPage(source));
                                     if (fb.shapeFamily === "one_worker_many_dates" && fb.rows.length > 0) {
                                         attempts = [fb.rows];
                                         usedFallbackRecovery = true;
@@ -1135,7 +1155,7 @@ export async function runProcessJob(
                                 warnings.push({ source, reason: `this file switched to the fallback model (${FALLBACK_VISION_MODEL}) after an earlier page's primary-model attempts came back empty, but even the fallback model's own voted attempts extracted zero worker rows for this page — likely genuinely illegible; please check the source PDF directly`, category: "scan_quality" });
                             } else {
                                 try {
-                                    const fb = await runAgentLoop(pageImage, `${source} fallback`, 0, 0, 42, targetWorker, onEvent, onCost, signal, 8, FALLBACK_VISION_MODEL, interpretationHint);
+                                    const fb = await runAgentLoop(pageImage, `${source} fallback`, 0, 0, 42, targetWorker, onEvent, onCost, signal, 8, FALLBACK_VISION_MODEL, interpretationHint, resolveFallbackMonthForPage(source));
                                     if (fb.shapeFamily === "one_date_many_workers" && fb.rows.workers.length > 0) {
                                         attempts = [fb.rows];
                                         warnings.push({ source, reason: `primary model (${timesheetModel}) extracted zero worker rows for this page; recovered rows using the fallback model (${FALLBACK_VISION_MODEL}) instead — this reading is not independently voted, please double-check against the source PDF`, category: "scan_quality" });
@@ -1168,7 +1188,7 @@ export async function runProcessJob(
                         warnings.push({ source, reason: `this file switched to the fallback model (${FALLBACK_VISION_MODEL}) after an earlier page's primary-model attempts came back empty, but even the fallback model's own voted attempts extracted zero worker rows for this page — likely genuinely illegible; please check the source PDF directly`, category: "scan_quality" });
                     } else if (primaryEmptyGrid) {
                         try {
-                            const fb = await runAgentLoop(pageImage, `${source} fallback`, 0, 0, 42, targetWorker, onEvent, onCost, signal, 8, FALLBACK_VISION_MODEL, interpretationHint);
+                            const fb = await runAgentLoop(pageImage, `${source} fallback`, 0, 0, 42, targetWorker, onEvent, onCost, signal, 8, FALLBACK_VISION_MODEL, interpretationHint, resolveFallbackMonthForPage(source));
                             if (fb.shapeFamily === "many_workers_many_dates" && fb.rows.workers.length > 0) {
                                 attempts = [fb.rows];
                                 warnings.push({ source, reason: `primary model (${timesheetModel}) extracted zero worker rows for this page; recovered rows using the fallback model (${FALLBACK_VISION_MODEL}) instead — this reading is not independently voted, please double-check against the source PDF`, category: "scan_quality" });
@@ -1324,7 +1344,7 @@ export async function runProcessJob(
                     return;
                 }
 
-                const prompt = buildPrompt(pageYear, pageContext, dataModel, interpretationHint);
+                const prompt = buildPrompt(pageYear, pageContext, dataModel, interpretationHint, resolveFallbackMonthForPage(source));
 
                 const bands = await cropIntoBands(pageImage, BANDS_PER_PAGE);
 

@@ -220,7 +220,16 @@ export async function runAgentLoop(
     signal?: AbortSignal,
     maxTurns: number = DEFAULT_MAX_TURNS,
     model: string = PRIMARY_VISION_MODEL,
-    interpretationHint?: string
+    interpretationHint?: string,
+    // The resolved calendar month (1-12) for THIS page, if one is known — either this specific
+    // page's own printed header (extractPageContext's resolvedMonth) or, failing that, the
+    // declared claim period when it unambiguously spans a single calendar month. A page with day
+    // numbers only (no month information anywhere on it at all, e.g. a bare 1-31 punch card) has
+    // nothing else to anchor "month" to — every emitted row needs SOME month, and without this the
+    // model has been observed defaulting to an arbitrary guess (e.g. January) rather than a
+    // genuinely informed one. Explicitly a LAST-RESORT fallback, not a hard override — see its use
+    // in the prompt text below.
+    fallbackMonth?: number
 ): Promise<AgentLoopResult> {
     const events: AgentEvent[] = [];
     const emit = (e: Omit<AgentEvent, "ts" | "source" | "attempt">) => {
@@ -229,9 +238,10 @@ export async function runAgentLoop(
         onEvent(full);
     };
 
-    const promptText = interpretationHint
-        ? `${SYSTEM_PROMPT}\n\nIMPORTANT — A caseworker reviewing this same document has already confirmed the following about how to read it: "${interpretationHint}". Apply this understanding when reading this page.`
-        : SYSTEM_PROMPT;
+    const fallbackMonthLine = fallbackMonth
+        ? `\n\nIf this page genuinely has no month information anywhere on it at all (no header, no per-row month digits) — e.g. a page that only lists bare day numbers 1-31 with nothing indicating which calendar month they belong to — use month ${fallbackMonth} as a last-resort fallback for every row's "month" field. Only use this when the page truly gives you nothing to go on; if the page states or implies a DIFFERENT month anywhere, that real information always wins over this fallback.`
+        : "";
+    const promptText = (interpretationHint ? `${SYSTEM_PROMPT}\n\nIMPORTANT — A caseworker reviewing this same document has already confirmed the following about how to read it: "${interpretationHint}". Apply this understanding when reading this page.` : SYSTEM_PROMPT) + fallbackMonthLine;
 
     let totalCost = 0;
     const messages: VisionMessage[] = [

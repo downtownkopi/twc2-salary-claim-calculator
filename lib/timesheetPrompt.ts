@@ -35,7 +35,16 @@ export function buildPrompt(
     pageContext: string,
     dataModelHint: PageDataModel,
     interpretationHint?: string,
+    // The resolved calendar month (1-12) for THIS page, if one is known — either this specific
+    // page's own printed header (extractPageContext's resolvedMonth) or, failing that, the
+    // declared claim period when it unambiguously spans a single calendar month. See its use
+    // below: a last-resort fallback for a page with day numbers only and no month information
+    // anywhere, never a license to override real visible information.
+    fallbackMonth?: number,
 ): string {
+    const fallbackMonthLine = fallbackMonth
+        ? `\n\nIf this page genuinely has no month information anywhere on it at all (no header, no per-row month digits) — e.g. a page that only lists bare day numbers 1-31 with nothing indicating which calendar month they belong to — use month ${fallbackMonth} as a last-resort fallback for every row's "month" field. Only use this when the page truly gives you nothing to go on; if the page states or implies a DIFFERENT month anywhere, that real information always wins over this fallback.`
+        : "";
     const hintLine =
         dataModelHint === "hours_total"
             ? "An earlier pass guessed that this page records total hours worked (and possibly overtime) rather than clock in/out times. Treat this only as a hint and verify the actual image. If clock times are visibly present, extract those instead."
@@ -47,7 +56,7 @@ export function buildPrompt(
 
     return `You are extracting attendance and work-time information from a single page of a worker's time or attendance record.
 
-        The page is used to fill a wage-claim spreadsheet for the year ${year}.
+        The page is used to fill a wage-claim spreadsheet for the year ${year}.${fallbackMonthLine}
 
         The page may be:
         - handwritten or typed/computer-generated
