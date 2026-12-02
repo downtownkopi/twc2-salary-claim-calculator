@@ -2730,8 +2730,21 @@
       const hasClaimPeriod = document.getElementById('contractStartDate').value && document.getElementById('contractEndDate').value;
       el.style.display = (!hasTimesheet && hasPayslipEntries && !hasClaimPeriod) ? 'block' : 'none';
     }
-    document.getElementById('contractStartDate').addEventListener('change', updateClaimPeriodPayslipWarning);
-    document.getElementById('contractEndDate').addEventListener('change', updateClaimPeriodPayslipWarning);
+    // detectAndInsertMissingDays only ever runs automatically right after a scan/rescan/append
+    // completes (renderFinalResult, spliceRescannedPage, mergeTimesheetPageBatch) — editing the
+    // Claim period fields AFTER that point (declaring one for the first time, correcting it, or
+    // widening/narrowing it) previously triggered no recompute at all, leaving any newly-eligible
+    // gap sitting as a stale "missing_data" warning forever until some unrelated action happened to
+    // re-run the auto-fill. Re-running it here on every Claim period edit keeps the auto-filled
+    // rows in sync with whatever period is currently declared, not just whatever it was at the last
+    // scan.
+    function onClaimPeriodChanged() {
+      updateClaimPeriodPayslipWarning();
+      detectAndInsertMissingDays();
+      recomputeMonthlyPayTotals();
+    }
+    document.getElementById('contractStartDate').addEventListener('change', onClaimPeriodChanged);
+    document.getElementById('contractEndDate').addEventListener('change', onClaimPeriodChanged);
 
     // Changing the declared standard re-evaluates every row already on screen, not just new ones —
     // otherwise a reviewer who adjusts this after the scan already ran would see stale warnings.
@@ -6374,10 +6387,10 @@
         if (document.getElementById('contractEndDate').value) formData.append('claimEndDate', document.getElementById('contractEndDate').value);
         // Isolating this page from its neighbors (excludedPages above) means it can't borrow a year
         // from an adjacent page the way the original full-batch scan could — see runProcessJob's
-        // fallbackYear param. Best available fallback: the first year the original scan detected
-        // anywhere in the batch: right virtually always (a real upload spans at most a couple of
-        // years), and even if wrong, the caseworker will immediately see it in the resulting dates.
-        if (currentYear && currentYear.length > 0) formData.append('fallbackYear', currentYear[0]);
+        // fallbackYear param and resolveFallbackYear's own comment for why claim-period-first matters
+        // especially here.
+        const rescanFallbackYear = resolveFallbackYear();
+        if (rescanFallbackYear !== null) formData.append('fallbackYear', rescanFallbackYear);
 
         try {
           const res = await fetch('/api/process', { method: 'POST', body: formData });
@@ -6601,7 +6614,8 @@
         };
         const scanHintVal = document.getElementById('scanHint').value.trim();
         if (scanHintVal) extraFields.interpretationHint = scanHintVal;
-        if (currentYear && currentYear.length > 0) extraFields.fallbackYear = String(currentYear[0]);
+        const appendFallbackYear = resolveFallbackYear();
+        if (appendFallbackYear !== null) extraFields.fallbackYear = String(appendFallbackYear);
         const claimStart = document.getElementById('contractStartDate').value;
         if (claimStart) extraFields.claimStartDate = claimStart;
         const claimEnd = document.getElementById('contractEndDate').value;
@@ -6628,7 +6642,8 @@
         formData.append('standardBreakHours', getStandardBreakHours());
         const scanHintVal = document.getElementById('scanHint').value.trim();
         if (scanHintVal) formData.append('interpretationHint', scanHintVal);
-        if (currentYear && currentYear.length > 0) formData.append('fallbackYear', currentYear[0]);
+        const addMoreFallbackYear = resolveFallbackYear();
+        if (addMoreFallbackYear !== null) formData.append('fallbackYear', addMoreFallbackYear);
         const claimStart = document.getElementById('contractStartDate').value;
         if (claimStart) formData.append('claimStartDate', claimStart);
         const claimEnd = document.getElementById('contractEndDate').value;
@@ -6784,7 +6799,8 @@
         formData.append('excludedIpaPages', JSON.stringify([...excludedIpaPages]));
         formData.append('standardBreakHours', getStandardBreakHours());
         formData.append('interpretationHint', hint);
-        if (currentYear && currentYear.length > 0) formData.append('fallbackYear', currentYear[0]);
+        const disagreementFallbackYear = resolveFallbackYear();
+        if (disagreementFallbackYear !== null) formData.append('fallbackYear', disagreementFallbackYear);
         // Same claim-period filter as the main submit handler — a multi-page disagreement rescan
         // must still respect the declared period, not just the original full-batch scan.
         if (document.getElementById('contractStartDate').value) formData.append('claimStartDate', document.getElementById('contractStartDate').value);
