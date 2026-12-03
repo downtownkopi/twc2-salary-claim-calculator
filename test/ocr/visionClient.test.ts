@@ -65,6 +65,11 @@ describe("combineHints", () => {
         expect(combineHints(undefined, undefined)).toBeUndefined();
     });
 
+    it("appends the blank-row safeguard whenever either hint is given, to stop a vivid example from being over-generalized to genuinely blank rows", () => {
+        expect(combineHints("rest day is Sunday", undefined)).toContain("genuinely blank");
+        expect(combineHints(undefined, "handwritten in Bengali")).toContain("genuinely blank");
+    });
+
     it("treats a blank/whitespace-only hint the same as unset", () => {
         expect(combineHints("   ", "")).toBeUndefined();
         expect(combineHints("real note", "   ")).not.toContain("FILE-SPECIFIC");

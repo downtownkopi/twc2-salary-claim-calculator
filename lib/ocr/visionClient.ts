@@ -389,7 +389,16 @@ function toWireMessage(m: VisionMessage): any {
     return { role: "user", content: m.content };
 }
 
-export async function sendVisionRequestWithTools(
+// Wrapped in LangSmith's traceable() same as sendVisionRequest/sendTextRequest above — this is the
+// ACTUAL per-row scanning call for the agentic discovery path (lib/ocr/agentLoop.ts's runAgentLoop),
+// which is this app's default mode (USE_AGENTIC_DISCOVERY, lib/jobs/shared.ts). Left unwrapped for a
+// while after the other two were added, which meant every "what did the model actually see/read"
+// LangSmith check only ever surfaced extractPageContext's page-classification call (a much shorter,
+// hint-free prompt) — never the real scan, including whatever interpretationHint/perFileHints text
+// it was actually given, making a leaked-hint theory impossible to confirm or rule out from traces
+// alone.
+export const sendVisionRequestWithTools = traceable(
+    async function sendVisionRequestWithTools(
     messages: VisionMessage[],
     tools: VisionTool[],
     temperature: number,
@@ -435,7 +444,8 @@ export async function sendVisionRequestWithTools(
         truncated: choice.finishReason === "length",
         cost: (response as any).usage?.cost ?? 0,
     };
-}
+    }
+);
 
 // Model replies are usually markdown-fenced (```json ... ```) but sometimes prefix/suffix the
 // JSON with stray characters or prose (e.g. a leading ">"). Strip fences if present, otherwise
@@ -508,5 +518,17 @@ export function combineHints(globalHint?: string, perFileHint?: string): string 
         globalHint && globalHint.trim() ? `GENERAL note for this whole claim: "${globalHint.trim()}"` : null,
         perFileHint && perFileHint.trim() ? `FILE-SPECIFIC note for THIS exact document only: "${perFileHint.trim()}"` : null,
     ].filter((p): p is string => p !== null);
-    return parts.length > 0 ? parts.join("\n\n") : undefined;
+    if (parts.length === 0) return undefined;
+    // A concrete worked example in a caseworker's note (e.g. "row '8, 17, 3' means clock-in 0800,
+    // normal end 1700+3h=2000") is exactly the kind of vivid, specific instruction that can make a
+    // model over-generalize it into "this is the worker's pattern for every day" — observed live:
+    // a note describing how to read THIS card's populated rows got applied to genuinely blank rows
+    // too, inventing a full day's times for a date the source document shows nothing at all for.
+    // Restated here, every time any note is given, specifically BECAUSE a note's own vivid example
+    // tends to crowd out the base prompt's general "don't invent data for a blank row" rule — this
+    // isn't optional context, it overrides anything the note above might seem to imply otherwise.
+    parts.push(
+        'This note explains how to READ a row that has something written on it — it does NOT mean every date follows the same pattern. A date with nothing written on it (no numbers in any column) is still genuinely blank: report it as blank/omitted exactly as the base instructions say, never apply this note\'s convention or formula to invent values for it.'
+    );
+    return parts.join("\n\n");
 }

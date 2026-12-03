@@ -1148,6 +1148,20 @@
       margin-bottom: 8px;
     }
 
+    /* Claim-level warnings not tied to any one date/page (e.g. the ambiguous-month check) — same
+       amber alert styling as .disagreement-group above, for a consistent "needs your attention,
+       not an error" visual language across both. */
+    #timesheetGeneralWarnings {
+      margin: 12px 0;
+    }
+    .general-warning-item {
+      border: 1px solid #e0a800;
+      background: #fffaf0;
+      border-radius: 6px;
+      padding: 12px;
+      margin-bottom: 12px;
+    }
+
     .disagreement-candidate {
       display: block;
       border: 1px solid #ddd;
@@ -1982,6 +1996,7 @@
       <div class="status" id="ipaAddMoreStatus"></div>
     </div>
     <div id="interpretationDisagreementPanel" style="display:none"></div>
+    <div id="timesheetGeneralWarnings" style="display:none"></div>
     <h3 id="pageReviewListHeading" style="display:none">Timesheet files</h3>
     <div id="pageReviewList"></div>
     <div class="add-more-files" id="pdfsAddMoreWrap" style="display:none">
@@ -3208,6 +3223,8 @@
       document.getElementById('ipaAddMoreInput').value = '';
       document.getElementById('ipaAddMoreStatus').textContent = '';
       document.getElementById('pageReviewListHeading').style.display = 'none';
+      document.getElementById('timesheetGeneralWarnings').innerHTML = '';
+      document.getElementById('timesheetGeneralWarnings').style.display = 'none';
       document.getElementById('pdfsAddMoreWrap').style.display = 'none';
       document.getElementById('pdfsAddMoreInput').value = '';
       document.getElementById('pdfsAddMoreStatus').textContent = '';
@@ -3564,6 +3581,7 @@
       // full date, so nothing downstream actually needs this.
       currentYear = data.years;
       currentCostByModel = data.costByModel || null;
+      renderGeneralWarnings(data.warnings);
       notifyIfPermitted('Scan complete', `Done in ${formatDuration(data.durationMs)} — ready to review.`);
 
       // Editable version (thumbnail + inputs) lives in the page-by-page review, same "verify against
@@ -3677,8 +3695,11 @@
             for (const row of matching) appendReviewRow(container, row);
           }
 
-          const droppedSlot = container.closest('.page-review-row')?.querySelector('.page-dropped-dates-slot');
+          const pageRow = container.closest('.page-review-row');
+          const droppedSlot = pageRow?.querySelector('.page-dropped-dates-slot');
           if (droppedSlot) droppedSlot.innerHTML = renderDroppedDatesNote(page, matching);
+          const warningsSlot = pageRow?.querySelector('.page-level-warnings-slot');
+          if (warningsSlot) warningsSlot.innerHTML = renderPageLevelWarnings(page);
 
           wireRosterPicker(container, page);
           matchedRows.push(...matching);
@@ -5763,15 +5784,24 @@
     /** Auto-inserts a default-shift row for any uncovered date implied by the declared work week, flagged for review. */
     function detectAndInsertMissingDays() {
       const rows = collectAllReviewRows();
-      if (rows.length === 0) return;
-
-      const accountedDates = new Set(rows.map(r => r.date));
-      const dates = [...accountedDates].sort();
 
       const contractStartVal = document.getElementById('contractStartDate').value;
       const contractStart = contractStartVal ? (() => { const [y, m, d] = contractStartVal.split('-').map(Number); return new Date(y, m - 1, d); })() : null;
       const contractEndVal = document.getElementById('contractEndDate').value;
       const contractEnd = contractEndVal ? (() => { const [y, m, d] = contractEndVal.split('-').map(Number); return new Date(y, m - 1, d); })() : null;
+
+      // A declared Claim period is sufficient on its own to build the whole skeleton — it doesn't
+      // need a single real row anywhere to know what to fill (that's the whole point of it being
+      // the "source of truth" below). Bailing out here whenever rows.length was 0 used to silently
+      // skip the ENTIRE auto-fill pass for a claim whose very first scan came back with zero
+      // extracted rows at all (e.g. a genuinely failed read, or a page that needed a rescan with a
+      // reading note before anything legible came out) — even though the declared period alone was
+      // already enough to build a full skeleton right then. Only bail out when there's truly
+      // nothing to anchor on at all: no rows AND no complete declared period either.
+      if (rows.length === 0 && !(contractStart && contractEnd)) return;
+
+      const accountedDates = new Set(rows.map(r => r.date));
+      const dates = [...accountedDates].sort();
 
       // The declared Claim period is the source of truth once BOTH ends are set — the caseworker
       // has directly stated the employment window, which is more reliable than inferring coverage
@@ -5798,15 +5828,14 @@
         // ENTIRE gap in between into the fill range, fabricating a whole phantom month of default-shift
         // rows for a month that was never actually touched at all. Each touched month is now expanded
         // independently instead.
-        // A month needs at least a couple of REAL rows before it's trusted enough to get the full
-        // calendar-month treatment below — a single lone row is exactly the profile of an OCR
-        // misread (one date's month digit read wrong) rather than a genuinely worked month, and
-        // fully expanding on that evidence alone is what fabricated a whole phantom month before.
-        const MIN_REAL_ROWS_TO_TRUST_MONTH = 2;
-        const rowCountByMonth = new Map();
-        for (const d of dates) rowCountByMonth.set(d.slice(0, 7), (rowCountByMonth.get(d.slice(0, 7)) || 0) + 1);
-        const rowBasedMonths = [...rowCountByMonth.keys()]
-          .filter(monthKey => rowCountByMonth.get(monthKey) >= MIN_REAL_ROWS_TO_TRUST_MONTH);
+        // Skeleton-first: the moment a month is touched AT ALL — even by a single real row — build
+        // the full calendar-month skeleton immediately, then let real extracted data overlay it as
+        // it comes in. No minimum-row threshold anymore (a prior version required 2+ rows before
+        // trusting a month, to guard against one OCR-misread digit fabricating a phantom month) —
+        // that threshold fought against this feature's own purpose: a single correctly-read row is
+        // still genuine evidence this month is real, and the caseworker-visible auto-filled rows
+        // this produces are explicitly flagged/guessed either way, never silently trusted.
+        const rowBasedMonths = new Set(dates.map(d => d.slice(0, 7)));
         // A page can print its own month header (lib/jobs/timesheetJob.ts's resolvedYear/
         // resolvedMonth, from extractPageContext's page-level read) even when it contributed ZERO
         // rows at all — a genuinely blank monthly template still has a printed "November 2026"
@@ -6102,6 +6131,37 @@
         </details>`;
     }
 
+    // A page-level warning with no `date` at all (e.g. "skipped a row with no determinable date" —
+    // a row whose month couldn't be resolved, so no date string could even be built; or "page does
+    // not appear to be a work time/attendance record... skipped, no scan attempts made") could never
+    // reach a caseworker before this: renderDroppedDatesNote requires w.date to group by, and
+    // detectAndInsertMissingDays only reads page.warnings to decide what NOT to auto-fill over, never
+    // to display anything. A page whose every row got dropped this way rendered as a bare "No entries
+    // extracted from this page" with zero explanation, even though the server already knew exactly
+    // why. Shown expanded (unlike the collapsed dropped-dates list above) since this is the ONLY
+    // explanation a fully-empty page will ever have.
+    /** Renders this page's own dateless warnings (ones renderDroppedDatesNote can't show) directly on its card. */
+    function renderPageLevelWarnings(page) {
+      const dateless = (page.warnings || []).filter(w => !w.date);
+      if (dateless.length === 0) return '';
+      return dateless.map(w => `<div class="general-warning-item">⚠ ${escapeHtml(w.reason)}</div>`).join('');
+    }
+
+    // Claim-level warnings the server already builds (runProcessJob's `generalWarnings` — anything
+    // not tied to one specific page/date, e.g. the ambiguous-month check) but which, until now, had
+    // no display path at all client-side — the only two prior readers of a warning were
+    // renderDroppedDatesNote (per-page, dated only) and detectAndInsertMissingDays' auto-fill skip
+    // logic (also dated only). A claim-level warning with no `date` simply vanished, unseen by the
+    // caseworker, regardless of how important it was.
+    /** Renders claim-level warnings with no specific page/date (e.g. the ambiguous-month check) as a visible banner. */
+    function renderGeneralWarnings(warnings) {
+      const el = document.getElementById('timesheetGeneralWarnings');
+      const list = warnings || [];
+      if (list.length === 0) { el.style.display = 'none'; el.innerHTML = ''; return; }
+      el.innerHTML = list.map(w => `<div class="general-warning-item">⚠ ${escapeHtml(w.reason)}</div>`).join('');
+      el.style.display = 'block';
+    }
+
     // Worker-roster page: picking a different name from the dropdown replaces whatever's currently
     // in this page's own list with that worker's reading — same "edit fields, get picked up at
     // Generate time" model every other row already uses, just constructed fresh rather than edited
@@ -6222,6 +6282,7 @@
         ${modelsUsedHtml}
         ${rosterHtml}
         <ul class="inline-review-list review-target-list"></ul>
+        <div class="page-level-warnings-slot"></div>
         <div class="page-dropped-dates-slot"></div>
         <div class="page-add-day">
           <div class="review-hint">Add a date this page's scan didn't pick up.</div>
@@ -6510,6 +6571,8 @@
 
       const droppedSlot = newRowEl.querySelector('.page-dropped-dates-slot');
       if (droppedSlot) droppedSlot.innerHTML = renderDroppedDatesNote(newPage, matching);
+      const warningsSlot = newRowEl.querySelector('.page-level-warnings-slot');
+      if (warningsSlot) warningsSlot.innerHTML = renderPageLevelWarnings(newPage);
 
       wireRosterPicker(container, newPage);
       newRowEl.querySelectorAll('.page-rescan-controls').forEach(wireTimesheetRescanControls);
@@ -6626,6 +6689,8 @@
         }
         const droppedSlot = cardEl.querySelector('.page-dropped-dates-slot');
         if (droppedSlot) droppedSlot.innerHTML = renderDroppedDatesNote(page, matching);
+        const warningsSlot = cardEl.querySelector('.page-level-warnings-slot');
+        if (warningsSlot) warningsSlot.innerHTML = renderPageLevelWarnings(page);
         wireRosterPicker(container, page);
         const addBtn = cardEl.querySelector('.page-add-day-btn');
         const extraList = cardEl.querySelector('.page-extra-list');
@@ -10285,6 +10350,8 @@
       ipaReviewEl.style.display = 'none';
       pageReviewList.innerHTML = '';
       document.getElementById('pageReviewListHeading').style.display = 'none';
+      document.getElementById('timesheetGeneralWarnings').innerHTML = '';
+      document.getElementById('timesheetGeneralWarnings').style.display = 'none';
       bankPageReviewListEl.innerHTML = '';
       bankPageReviewListEl.style.display = 'none';
       document.getElementById('bankPageReviewListHeading').style.display = 'none';

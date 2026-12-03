@@ -67,7 +67,8 @@ export type WarningCategory =
     | "skipped_invalid" // skipped due to structurally invalid data (bad date, odd time count, etc.)
     | "scan_quality" // page/attempt-level issues (truncation, failed calls, verification pass itself failing)
     | "system" // file-level errors (couldn't read a PDF, etc.)
-    | "outside_claim_period"; // read off the source page fine, but the date falls outside the declared claim period — excluded from the claim
+    | "outside_claim_period" // read off the source page fine, but the date falls outside the declared claim period — excluded from the claim
+    | "ambiguous_month"; // claim-level, not tied to one date: 2+ uploaded files have no month of their own and got silently anchored to the same single-month declared claim period — real for exactly one of them at most
 
 export type FillWarning = {
     source: string;

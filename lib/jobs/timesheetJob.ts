@@ -432,14 +432,22 @@ export async function runProcessJob(
     // see its own use in the final pageReviews construction below (lets the client recognize "this
     // page's whole month" even when zero rows were read off it, e.g. a genuinely blank template).
     const resolvedMonthBySource = new Map<string, number>();
+    // Which uploaded files have NO month of their own anywhere (every one of their pages came back
+    // with resolvedMonth null) — used just below to detect the specific case where this actually
+    // matters: 2+ such files sharing one single-month declared claim period would otherwise both
+    // get silently anchored to the exact same dates (see resolveFallbackMonthForPage), colliding
+    // every date they both happen to number the same way (near-universal for a bare 1-31 card).
+    const fileHasOwnMonth: boolean[] = [];
     for (let fi = 0; fi < files.length; fi++) {
         const images = imagesByFile[fi];
         if (!images) continue;
         const sources = Array.from({ length: images.length }, (_, i) => `${files[fi].originalname} p${i + 1}`).filter(s => pageContextCache.has(s));
+        let anyMonth = false;
         for (const source of sources) {
             const m = pageContextCache.get(source)!.month;
-            if (m !== null) resolvedMonthBySource.set(source, m);
+            if (m !== null) { resolvedMonthBySource.set(source, m); anyMonth = true; }
         }
+        fileHasOwnMonth[fi] = anyMonth;
         let lastKnown: number | null = null;
         for (const source of sources) {
             const y = pageContextCache.get(source)!.year;
@@ -465,6 +473,23 @@ export async function runProcessJob(
         claimStartDate && claimEndDate && claimStartDate.slice(0, 7) === claimEndDate.slice(0, 7)
             ? Number(claimStartDate.slice(5, 7))
             : null;
+    // 2+ files with no month of their own, both falling back to the SAME single-month claim
+    // period, is exactly the case that silently produces colliding dates (see fileHasOwnMonth's own
+    // comment) — flagged once, claim-level, not tied to any one date, rather than leaving the
+    // caseworker to notice it only via a pile of "2 shifts collapsed" warnings on every shared date.
+    // Only a warning, never a hard block — a caseworker who genuinely has 2 header-less files that
+    // really are both the same month (e.g. two pages of one physical card, or an honest duplicate
+    // they're already aware of) should still be able to proceed.
+    if (claimPeriodSingleMonth !== null) {
+        const headerlessFiles = files.filter((_, fi) => fileHasOwnMonth[fi] === false);
+        if (headerlessFiles.length >= 2) {
+            warnings.push({
+                source: headerlessFiles.map(f => f.originalname).join(", "),
+                reason: `${headerlessFiles.length} uploaded files (${headerlessFiles.map(f => f.originalname).join(", ")}) have no printed month/year header of their own — all of them got anchored to the single declared claim period month (${claimPeriodSingleMonth}) for any date resolution. If these files are actually DIFFERENT months, every date they both number the same way will incorrectly collide (shown as "shifts collapsed" warnings on those rows) — please verify, or scan/rescan them with distinct claim periods if they genuinely cover different months.`,
+                category: "ambiguous_month",
+            });
+        }
+    }
     // The per-row scan prompts (buildPrompt/runAgentLoop) need SOME month for every row they emit
     // — unlike year, there's no null escape hatch in the output schema, so a page that genuinely
     // has no month information anywhere (e.g. a bare day-numbers-only punch card) otherwise forces
