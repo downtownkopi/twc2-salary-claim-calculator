@@ -1,6 +1,6 @@
 import { sendVisionRequestWithTools, PRIMARY_VISION_MODEL, type VisionMessage, type VisionTool, type VisionToolCall } from "./visionClient";
 import { cropRegion } from "./images";
-import { coerceBbox, coerceYear, coerceOptionalNumber, type ParsedEntry, type RosterPageAttempt } from "../reconcile";
+import { coerceBbox, coerceYear, coerceOptionalNumber, MAX_BBOX_HEIGHT_FRACTION, type ParsedEntry, type RosterPageAttempt } from "../reconcile";
 
 // Replaces extractPageContext's fixed dataModel classification (lib/ocr/pageScan.ts) for page
 // SHAPE discovery. Rather than a single deterministic call funneling every page into one of a
@@ -92,6 +92,8 @@ If shapeFamily is "one_worker_many_dates", rows is a JSON ARRAY, one object per 
 
   bbox must always be relative to the FULL original page image, never to a cropped sub-image you may have looked at via cropRegion — if you zoomed in to read a date, still report its bbox in the original full-page coordinate frame.
 
+  IF the page is a traditional one-row-per-calendar-day table with a date column that's genuinely in order top-to-bottom (the common case — day numbers 1-31, or whichever subset is printed, each on their own line) — ALSO report a top-level "tableAnchor" alongside rows (sibling to "rows", not inside it): { "points": [ { "day": <day number of this calibration row>, "y": <vertical CENTER of that row, fraction 0-1 of the full page height> }, ... ], "left": <left edge, fraction 0-1, of where the written-in values start (not the day-number column itself)>, "right": <right edge, fraction 0-1, of the written-in value area> }. Report AT LEAST 3-4 points spread across the table — the first visible row, the last visible row, AND 1-2 more roughly evenly spaced in between (e.g. around 1/3 and 2/3 of the way down) — not just first+last. A photographed page is rarely perfectly flat/orthogonal, so equal real-world row spacing does NOT reliably map to equal pixel spacing top-to-bottom; more calibration points spread through the table keep each interpolated row close to a real nearby reference instead of drifting the further it is from just 2 endpoints. Omit tableAnchor (leave it null) entirely for a non-uniform layout (free-form list, calendar grid, punch-log) — only report it when you're confident the rows are genuinely in simple top-to-bottom day order.
+
   OVERNIGHT SHIFTS: a shift can end after midnight on the NEXT calendar day (e.g. "8:00am to 4:00am" the following morning). Still encode this as a normal two-value pair using the plain bare HHMM digits for whatever time is actually written — 4:00am is simply 400 — even though it's numerically SMALLER than the start time and belongs to the next day. Do NOT put null in the times array for a value you can actually read just because it's an overnight end-time, and do NOT drop the value or move it to notes instead — [800, 400] is a complete, valid, correctly-encoded pair for "8:00am to 4:00am overnight". Only use null for a time value that is genuinely illegible, not one you read but weren't sure how to format.
 
   A SHORTHAND TIME LIKE "4AM"/"9PM" (an hour number plus AM/PM, no colon, no separate minutes) IS NOT ILLEGIBLE — it is a complete, fully-readable clock time with zero minutes. If you can read the text "4AM", you can encode it: it is 400, full stop. "9PM" is 2100. "12PM" is 1200. "12AM" is midnight (0 or 2400 as endpoint, per the 12am/12pm rule above). Do NOT write "illegible" or null in notes for a value you just transcribed as readable text in your own notes field — if your notes say you read "4AM", your times array MUST contain 400 for that position, not null. Reading the letters correctly but refusing to convert them to the equivalent integer is a self-contradiction; never do this.
@@ -146,6 +148,22 @@ function buildTools(allowCropAndFlag: boolean): VisionTool[] {
                 rows: {
                     description: "A JSON array (for one_worker_many_dates) or JSON object (for one_date_many_workers / many_workers_many_dates) — exact shape per the system prompt. Never a stringified/escaped JSON string.",
                     oneOf: [{ type: "array" }, { type: "object" }],
+                },
+                tableAnchor: {
+                    description: "Only for a one-row-per-day table in simple top-to-bottom day order (shapeFamily one_worker_many_dates) — see the system prompt. Report 3-4 calibration points spread across the table, not just first+last. Omit/null for any other layout.",
+                    type: ["object", "null"],
+                    properties: {
+                        points: {
+                            type: "array",
+                            items: {
+                                type: "object",
+                                properties: { day: { type: "number" }, y: { type: "number" } },
+                                required: ["day", "y"],
+                            },
+                        },
+                        left: { type: "number" },
+                        right: { type: "number" },
+                    },
                 },
             },
             required: ["shapeFamily", "rows"],
@@ -247,6 +265,7 @@ export async function runAgentLoop(
     const messages: VisionMessage[] = [
         { role: "user", content: [{ type: "text", text: promptText }, imageContent(pageImage)] },
     ];
+    const cropTracker: CropTracker = { smallest: null, area: Infinity };
 
     for (let turn = 0; turn < maxTurns; turn++) {
         if (signal?.aborted) {
@@ -306,7 +325,7 @@ export async function runAgentLoop(
 
         let terminal: AgentLoopTerminal | null = null;
         for (const call of response.toolCalls) {
-            const result = await executeTool(call, pageImage, targetWorker, emit);
+            const result = await executeTool(call, pageImage, targetWorker, emit, cropTracker);
             messages.push({ role: "tool", toolCallId: call.id, content: result.toolResultContent });
             if (result.terminal) terminal = result.terminal;
         }
@@ -322,11 +341,89 @@ type ToolExecutionResult = {
     terminal?: AgentLoopTerminal;
 };
 
+export type TableAnchor = { points: { day: number; y: number }[]; left: number; right: number };
+
+// Validates the model's per-page table calibration (see SYSTEM_PROMPT's tableAnchor
+// instructions) — rejects anything not fully numeric/in-range, or with fewer than 2 DISTINCT days
+// (can't interpolate a row height off a single point), rather than silently producing NaN/Infinity
+// downstream in bboxFromAnchor. Sorted by day ascending so bboxFromAnchor can assume that order.
+export function coerceTableAnchor(v: unknown): TableAnchor | null {
+    if (!v || typeof v !== "object") return null;
+    const o = v as Record<string, unknown>;
+    const inRange01 = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 1;
+    const isDay = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 1 && n <= 31;
+    if (!inRange01(o.left) || !inRange01(o.right) || o.right <= o.left) return null;
+    if (!Array.isArray(o.points)) return null;
+    const points = o.points
+        .filter((p): p is { day: number; y: number } => !!p && typeof p === "object" && isDay((p as any).day) && inRange01((p as any).y))
+        .map(p => ({ day: p.day, y: p.y }))
+        .sort((a, b) => a.day - b.day);
+    const distinctDays = new Set(points.map(p => p.day));
+    if (distinctDays.size < 2) return null;
+    return { points, left: o.left, right: o.right };
+}
+
+// Computes one date's row bbox by PIECEWISE linear interpolation across every calibration point
+// given, not a single first-to-last line. A photographed (as opposed to flat-scanned) page is
+// rarely perfectly orthogonal — a slight tilt/perspective means EQUAL real-world row spacing does
+// NOT map to equal pixel spacing, so a single global line drifts further off the further a date is
+// from the 2 endpoints (observed live: day 27 landing on day 29's actual row). Interpolating within
+// whichever pair of adjacent calibration points brackets this day keeps the error local to that one
+// segment instead of compounding across the whole table — more calibration points (the model is
+// asked for 3-4, not just first/last) means shorter segments and less room for any one of them to
+// drift. A day outside every calibration point's range (rare — only if the model's first/last
+// points weren't genuinely the first/last visible rows) extrapolates off the nearest edge segment.
+export function bboxFromAnchor(anchor: TableAnchor, day: number): { x: number; y: number; w: number; h: number } {
+    const pts = anchor.points;
+    let lo = pts[0], hi = pts[pts.length - 1];
+    for (let i = 0; i < pts.length - 1; i++) {
+        if (pts[i].day <= day && day <= pts[i + 1].day && pts[i].day !== pts[i + 1].day) {
+            lo = pts[i];
+            hi = pts[i + 1];
+            break;
+        }
+    }
+    // Still need a non-degenerate segment even when every point shares one day's extrapolation
+    // range (e.g. day falls before the first point) — fall back to the first two distinct-day
+    // points, or the last two, for the slope.
+    if (lo.day === hi.day) {
+        const distinct = pts.filter((p, i) => i === 0 || p.day !== pts[0].day);
+        if (distinct.length > 0) { lo = pts[0]; hi = distinct[0]; }
+    }
+    const rowHeight = Math.abs((hi.y - lo.y) / (hi.day - lo.day));
+    const centerY = lo.y + (day - lo.day) * ((hi.y - lo.y) / (hi.day - lo.day));
+    const h = Math.max(0.005, Math.min(rowHeight, MAX_BBOX_HEIGHT_FRACTION));
+    return {
+        x: anchor.left,
+        y: Math.max(0, Math.min(1 - h, centerY - h / 2)),
+        w: Math.max(0, Math.min(1, anchor.right - anchor.left)),
+        h,
+    };
+}
+
+// A row's self-reported bbox (emitted alongside its data, from memory, after the model has
+// potentially already moved on) is a free-hand guess — no real layout/OCR grounding behind it,
+// which is why the review UI's hover-highlight can land noticeably off. A cropRegion call is a
+// MUCH better-grounded coordinate: the model deliberately chose that exact box to zoom into
+// before reading, in the same fraction-of-full-page-image frame emitRows itself already uses (see
+// lib/ocr/images.ts's cropRegion). Tracking the single SMALLEST (most zoomed-in, so most likely
+// one-row-sized rather than whole-table-sized) crop seen across the whole run and using it as a
+// fallback — only when a row's own bbox came back null — turns "no highlight at all" into "the
+// tightest region the model actually looked at," without overriding a row that already has its own
+// (possibly less precise, but at least row-specific) self-reported estimate. Only trusted as a
+// fallback when it's actually tight (area below MAX_CROP_FALLBACK_AREA) — a model that only ever
+// cropped broadly (e.g. "zoom into this half of the table") would otherwise hand every row with a
+// null bbox that SAME oversized box, which renders as one giant highlight spanning many rows —
+// worse than showing no highlight at all for those rows.
+const MAX_CROP_FALLBACK_AREA = 0.05; // ~5% of the full page — roughly one row's worth on a typical dense table
+type CropTracker = { smallest: { x: number; y: number; w: number; h: number } | null; area: number };
+
 async function executeTool(
     call: VisionToolCall,
     pageImage: string,
     targetWorker: { name: string | null; fin: string | null },
-    emit: (e: Omit<AgentEvent, "ts" | "source" | "attempt">) => void
+    emit: (e: Omit<AgentEvent, "ts" | "source" | "attempt">) => void,
+    cropTracker: CropTracker
 ): Promise<ToolExecutionResult> {
     const args = (call.arguments ?? {}) as Record<string, any>;
 
@@ -334,6 +431,13 @@ async function executeTool(
         case "cropRegion": {
             const bbox = { left: Number(args.left), top: Number(args.top), width: Number(args.width), height: Number(args.height) };
             emit({ kind: "tool_call", label: "Cropping into page region", detail: JSON.stringify(bbox) });
+            if (Number.isFinite(bbox.width) && Number.isFinite(bbox.height) && bbox.width > 0 && bbox.height > 0) {
+                const area = bbox.width * bbox.height;
+                if (cropTracker.smallest === null || area < cropTracker.area) {
+                    cropTracker.smallest = { x: bbox.left, y: bbox.top, w: bbox.width, h: bbox.height };
+                    cropTracker.area = area;
+                }
+            }
             try {
                 const cropped = await cropRegion(pageImage, bbox);
                 return { toolResultContent: [{ type: "text", text: "Here is the cropped region:" }, imageContent(cropped)] };
@@ -386,10 +490,21 @@ async function executeTool(
             // absent field (the overwhelming majority of pages never print one) to null rather than
             // leaving it `undefined`, which lib/reconcile.ts's year-voting treats as "reported a
             // value" (anything !== null) instead of "didn't report one".
+            const fallbackBbox = cropTracker.area <= MAX_CROP_FALLBACK_AREA ? cropTracker.smallest : null;
+            // A table-wide anchor (2 calibration rows + the written-value column's left/right
+            // extent) lets every OTHER row's box be computed by exact interpolation off its own day
+            // number — far more reliable than a separately-estimated-per-row guess, since it's
+            // grounded in just 2 real observations instead of 30+ independent ones. Only trusted
+            // for a genuinely uniform one-row-per-day table (shapeFamily one_worker_many_dates); the
+            // model is told to omit it for any other layout. Takes priority over the row's own
+            // self-reported bbox when both exist, for exactly this reason.
+            const tableAnchor = expectArray ? coerceTableAnchor(args.tableAnchor) : null;
             if (expectArray) {
                 for (const row of rows as Record<string, unknown>[]) {
                     if (row && typeof row === "object") {
-                        row.bbox = coerceBbox(row.bbox);
+                        const day = typeof row.day === "number" ? row.day : null;
+                        const geometricBbox = tableAnchor && day !== null ? bboxFromAnchor(tableAnchor, day) : null;
+                        row.bbox = geometricBbox ?? coerceBbox(row.bbox) ?? fallbackBbox;
                         row.year = coerceYear(row.year);
                         row.breakHours = coerceOptionalNumber(row.breakHours);
                     }
@@ -402,7 +517,7 @@ async function executeTool(
                         if (Array.isArray(cells)) {
                             for (const c of cells) {
                                 if (c && typeof c === "object") {
-                                    (c as Record<string, unknown>).bbox = coerceBbox((c as Record<string, unknown>).bbox);
+                                    (c as Record<string, unknown>).bbox = coerceBbox((c as Record<string, unknown>).bbox) ?? fallbackBbox;
                                     (c as Record<string, unknown>).year = coerceYear((c as Record<string, unknown>).year);
                                     (c as Record<string, unknown>).breakHours = coerceOptionalNumber((c as Record<string, unknown>).breakHours);
                                 }

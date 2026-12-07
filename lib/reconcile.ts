@@ -1,6 +1,17 @@
 import type { FillWarning } from "./xlsx";
 import { matchWorker, type RosterCandidate, type WorkerMatchConfidence } from "./workerMatch";
 
+// A single date's row/cell can never legitimately span this much of the FULL PAGE's height — even
+// a sparse page with as few as ~10 real rows still has each row under this, and a genuinely dense
+// page (20-31 rows) puts it several times over. A model occasionally reports a wildly oversized
+// height anyway (observed live: h=0.45 — nearly half the page — for what was visually a single
+// handwritten row), which renders as a highlight box visually spanning many OTHER rows above/below
+// the real one, actively misleading rather than just imprecise. CLAMPED (not rejected) to this cap
+// — rejecting outright (an earlier version of this) left most rows with no highlight at all
+// whenever the model's estimate ran a bit generous, which is worse than a box that's merely capped
+// at a sane size; a clamped box still points the caseworker at roughly the right area.
+export const MAX_BBOX_HEIGHT_FRACTION = 0.12;
+
 // Coerces a model-reported bbox into {x,y,w,h} (all finite, in [0,1]), or null if it isn't usable.
 // Unlike e.g. lib/payslips.ts, raw timesheet scan output is otherwise trusted as-is with no
 // coercion layer — bbox gets this one because a model occasionally reports it as a bare
@@ -9,7 +20,8 @@ import { matchWorker, type RosterCandidate, type WorkerMatchConfidence } from ".
 // consumed (the review UI's highlight box) instead of being caught here.
 /**
  * Coerces a model-reported bbox (object `{x,y,w,h}` or bare array `[x,y,w,h]`) into the canonical
- * `{x,y,w,h}` shape, or `null` if it isn't usable.
+ * `{x,y,w,h}` shape (height clamped to {@link MAX_BBOX_HEIGHT_FRACTION}), or `null` if it isn't
+ * usable at all.
  *
  * @param v - The raw `bbox` value from a model's JSON reply.
  * @returns The coerced bbox, or `null`.
@@ -18,12 +30,12 @@ export function coerceBbox(v: unknown): { x: number; y: number; w: number; h: nu
     const inRange = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 1;
     if (Array.isArray(v) && v.length === 4 && v.every(inRange)) {
         const [x, y, w, h] = v as number[];
-        return { x, y, w, h };
+        return { x, y, w, h: Math.min(h, MAX_BBOX_HEIGHT_FRACTION) };
     }
     if (typeof v === "object" && v !== null) {
         const o = v as Record<string, unknown>;
         if (inRange(o.x) && inRange(o.y) && inRange(o.w) && inRange(o.h)) {
-            return { x: o.x, y: o.y, w: o.w, h: o.h };
+            return { x: o.x, y: o.y, w: o.w, h: Math.min(o.h, MAX_BBOX_HEIGHT_FRACTION) };
         }
     }
     return null;

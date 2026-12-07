@@ -2649,7 +2649,7 @@
           });
         });
       } catch (err) {
-        pdfsStageEl.innerHTML = `<div class="stage-error">Preview failed: ${escapeHtml(err.message)}</div>`;
+        pdfsStageEl.innerHTML = `<div class="stage-error">Preview failed: ${escapeHtml(friendlyErrorMessage(err))}</div>`;
       }
     }
 
@@ -2701,7 +2701,7 @@
           });
         });
       } catch (err) {
-        ipaStageEl.innerHTML = `<div class="stage-error">Preview failed: ${escapeHtml(err.message)}</div>`;
+        ipaStageEl.innerHTML = `<div class="stage-error">Preview failed: ${escapeHtml(friendlyErrorMessage(err))}</div>`;
       }
     }
 
@@ -3027,7 +3027,7 @@
             compiledNonFixedAllowanceTiers.push({ once: false, test, amount, label: expression || 'always' });
             understood.push(`"${expression || 'always'}" → $${amount}/day`);
           } catch (e) {
-            dropped.push(`"${expression}" — ${e.message}`);
+            dropped.push(`"${expression}" — ${friendlyErrorMessage(e)}`);
           }
         }
         const lines = [];
@@ -3038,7 +3038,7 @@
         nonFixedAllowanceParsedSummaryEl.style.display = 'block';
         return true;
       } catch (e) {
-        nonFixedAllowanceParsedSummaryEl.innerHTML = `⚠ Couldn't parse the allowance rules: ${e.message}`;
+        nonFixedAllowanceParsedSummaryEl.innerHTML = `⚠ Couldn't parse the allowance rules: ${friendlyErrorMessage(e)}`;
         nonFixedAllowanceParsedSummaryEl.style.display = 'block';
         return false;
       }
@@ -3264,8 +3264,8 @@
           mainErrored = true;
           stopScanTimer();
           statusEl.className = 'status error';
-          statusEl.textContent = 'Error: ' + err.message;
-          notifyIfPermitted('Scan failed', err.message);
+          statusEl.textContent = 'Error: ' + friendlyErrorMessage(err);
+          notifyIfPermitted('Scan failed', friendlyErrorMessage(err));
         } finally {
           currentMainJobId = null;
           stopScanBtn.style.display = 'none';
@@ -3285,7 +3285,7 @@
         appendSyntheticEvent(`${label}: scanning ${inputEl.files.length} file(s)…`, 'info');
         return scanPromise
           .then(result => { appendSyntheticEvent(`${label}: done`, 'terminal'); return result; })
-          .catch(err => { appendSyntheticEvent(`${label}: failed — ${err.message}`, 'error'); throw err; });
+          .catch(err => { appendSyntheticEvent(`${label}: failed — ${friendlyErrorMessage(err)}`, 'error'); throw err; });
       }
 
       const [mainResult, bankResult, medicalResult, medicalCertResult, payslipsResult] = await Promise.allSettled([
@@ -3874,7 +3874,7 @@
         URL.revokeObjectURL(url);
       } catch (err) {
         statusEl.className = 'status error';
-        statusEl.textContent = 'Error: ' + err.message;
+        statusEl.textContent = 'Error: ' + friendlyErrorMessage(err);
       } finally {
         btn.disabled = false;
       }
@@ -6389,7 +6389,7 @@
         statusEl.textContent = 'Added successfully.';
       } catch (err) {
         statusEl.className = 'status error';
-        statusEl.textContent = 'Error: ' + err.message;
+        statusEl.textContent = 'Error: ' + friendlyErrorMessage(err);
       } finally {
         btn.disabled = false;
       }
@@ -6432,7 +6432,7 @@
         }
       } catch (err) {
         statusEl.className = 'page-rescan-status error';
-        statusEl.textContent = 'Error: ' + err.message;
+        statusEl.textContent = 'Error: ' + friendlyErrorMessage(err);
       } finally {
         btn.disabled = false;
       }
@@ -6530,7 +6530,7 @@
           applyRescannedTimesheetPage(controls.closest('.page-review-row'), result, key);
         } catch (err) {
           statusEl.className = 'page-rescan-status error';
-          statusEl.textContent = 'Error: ' + err.message;
+          statusEl.textContent = 'Error: ' + friendlyErrorMessage(err);
         } finally {
           rescanBtn.disabled = false;
         }
@@ -6793,7 +6793,7 @@
         input.value = '';
       } catch (err) {
         statusEl.className = 'status error';
-        statusEl.textContent = 'Error: ' + err.message;
+        statusEl.textContent = 'Error: ' + friendlyErrorMessage(err);
       } finally {
         btn.disabled = false;
       }
@@ -6961,7 +6961,7 @@
           groupEl.querySelectorAll('input, textarea').forEach(el => { el.disabled = true; });
         } catch (err) {
           statusEl.className = 'disagreement-status error';
-          statusEl.textContent = 'Error: ' + err.message;
+          statusEl.textContent = 'Error: ' + friendlyErrorMessage(err);
           resolveBtn.disabled = false;
         }
       });
@@ -7095,7 +7095,7 @@
           applyRescannedIpa(result);
         } catch (err) {
           statusEl.className = 'page-rescan-status error';
-          statusEl.textContent = 'Error: ' + err.message;
+          statusEl.textContent = 'Error: ' + friendlyErrorMessage(err);
         } finally {
           rescanBtn.disabled = false;
         }
@@ -7196,7 +7196,7 @@
         }
       } catch (err) {
         statusEl.className = 'status error';
-        statusEl.textContent = 'Error: ' + err.message;
+        statusEl.textContent = 'Error: ' + friendlyErrorMessage(err);
       } finally {
         btn.disabled = false;
       }
@@ -7367,6 +7367,27 @@
       return ` — $${usd.toFixed(4)} in model credits`;
     }
 
+    // A raw browser/network error's .message is written for a developer's console, not a
+    // caseworker's screen — "Failed to fetch" (Chrome), "NetworkError when attempting to fetch
+    // resource" (Firefox), "Load failed" (Safari) all mean the exact same thing in practice (the
+    // request never reached the server at all — offline, server down, or a connection drop
+    // mid-request) but none of them say that in plain words. Every error shown anywhere in this
+    // app (status lines, stage-error banners, notifications) is funneled through this first, so a
+    // caseworker sees something they can actually act on instead of an internal error string.
+    /** Converts a raw JS/fetch error into caseworker-readable text, recognizing common
+     * browser-level network failures and rewording them; any other error's own message (most of
+     * which already come from this app's own server, written for a human) passes through as-is. */
+    function friendlyErrorMessage(err) {
+      if (!err) return 'Something went wrong — please try again.';
+      const msg = String(err.message || err);
+      if (err.name === 'AbortError') return 'Cancelled.';
+      if (/failed to fetch|networkerror|load failed|network request failed|fetch failed|network error/i.test(msg)) {
+        return "Couldn't reach the server — check your internet connection and try again. If this keeps happening, the server may be temporarily down.";
+      }
+      if (/timed? ?out/i.test(msg)) return 'That took too long and timed out — please try again.';
+      return msg;
+    }
+
     /** Escapes HTML-special characters so untrusted/scanned text can be safely inserted into innerHTML. */
     function escapeHtml(s) {
       return String(s).replace(/[&<>"']/g, c => ({
@@ -7487,7 +7508,7 @@
           });
         });
       } catch (err) {
-        bankStatementStageEl.innerHTML = `<div class="stage-error">Preview failed: ${escapeHtml(err.message)}</div>`;
+        bankStatementStageEl.innerHTML = `<div class="stage-error">Preview failed: ${escapeHtml(friendlyErrorMessage(err))}</div>`;
       }
     }
 
@@ -7863,7 +7884,7 @@
           applyRescannedBankPage(controls.closest('.page-review-row'), freshPage, key);
         } catch (err) {
           statusEl.className = 'page-rescan-status error';
-          statusEl.textContent = 'Error: ' + err.message;
+          statusEl.textContent = 'Error: ' + friendlyErrorMessage(err);
         } finally {
           rescanBtn.disabled = false;
         }
@@ -7998,7 +8019,7 @@
         input.value = '';
       } catch (err) {
         statusEl.className = 'status error';
-        statusEl.textContent = 'Error: ' + err.message;
+        statusEl.textContent = 'Error: ' + friendlyErrorMessage(err);
       } finally {
         btn.disabled = false;
       }
@@ -8067,7 +8088,7 @@
         return result.costUsd;
       } catch (err) {
         bankStatusEl.className = 'status error';
-        bankStatusEl.textContent = 'Error: ' + err.message;
+        bankStatusEl.textContent = 'Error: ' + friendlyErrorMessage(err);
       }
     }
 
@@ -8165,7 +8186,7 @@
           });
         });
       } catch (err) {
-        medicalBillsStageEl.innerHTML = `<div class="stage-error">Preview failed: ${escapeHtml(err.message)}</div>`;
+        medicalBillsStageEl.innerHTML = `<div class="stage-error">Preview failed: ${escapeHtml(friendlyErrorMessage(err))}</div>`;
       }
     }
 
@@ -8382,7 +8403,7 @@
           applyRescannedMedicalPage(controls.closest('.page-review-row'), freshPage, key);
         } catch (err) {
           statusEl.className = 'page-rescan-status error';
-          statusEl.textContent = 'Error: ' + err.message;
+          statusEl.textContent = 'Error: ' + friendlyErrorMessage(err);
         } finally {
           rescanBtn.disabled = false;
         }
@@ -8506,7 +8527,7 @@
         input.value = '';
       } catch (err) {
         statusEl.className = 'status error';
-        statusEl.textContent = 'Error: ' + err.message;
+        statusEl.textContent = 'Error: ' + friendlyErrorMessage(err);
       } finally {
         btn.disabled = false;
       }
@@ -8606,7 +8627,7 @@
         return result.costUsd;
       } catch (err) {
         medicalBillsStatusEl.className = 'status error';
-        medicalBillsStatusEl.textContent = 'Error: ' + err.message;
+        medicalBillsStatusEl.textContent = 'Error: ' + friendlyErrorMessage(err);
       }
     }
 
@@ -8701,7 +8722,7 @@
           });
         });
       } catch (err) {
-        medicalCertificatesStageEl.innerHTML = `<div class="stage-error">Preview failed: ${escapeHtml(err.message)}</div>`;
+        medicalCertificatesStageEl.innerHTML = `<div class="stage-error">Preview failed: ${escapeHtml(friendlyErrorMessage(err))}</div>`;
       }
     }
 
@@ -8926,7 +8947,7 @@
           applyRescannedMedicalCertPage(controls.closest('.page-review-row'), freshPage, key);
         } catch (err) {
           statusEl.className = 'page-rescan-status error';
-          statusEl.textContent = 'Error: ' + err.message;
+          statusEl.textContent = 'Error: ' + friendlyErrorMessage(err);
         } finally {
           rescanBtn.disabled = false;
         }
@@ -9050,7 +9071,7 @@
         input.value = '';
       } catch (err) {
         statusEl.className = 'status error';
-        statusEl.textContent = 'Error: ' + err.message;
+        statusEl.textContent = 'Error: ' + friendlyErrorMessage(err);
       } finally {
         btn.disabled = false;
       }
@@ -9117,7 +9138,7 @@
         return result.costUsd;
       } catch (err) {
         medicalCertificatesStatusEl.className = 'status error';
-        medicalCertificatesStatusEl.textContent = 'Error: ' + err.message;
+        medicalCertificatesStatusEl.textContent = 'Error: ' + friendlyErrorMessage(err);
       }
     }
 
@@ -9211,7 +9232,7 @@
           });
         });
       } catch (err) {
-        payslipsStageEl.innerHTML = `<div class="stage-error">Preview failed: ${escapeHtml(err.message)}</div>`;
+        payslipsStageEl.innerHTML = `<div class="stage-error">Preview failed: ${escapeHtml(friendlyErrorMessage(err))}</div>`;
       }
     }
 
@@ -9861,7 +9882,7 @@
           applyRescannedPayslipPage(controls.closest('.page-review-row'), freshPage, key);
         } catch (err) {
           statusEl.className = 'page-rescan-status error';
-          statusEl.textContent = 'Error: ' + err.message;
+          statusEl.textContent = 'Error: ' + friendlyErrorMessage(err);
         } finally {
           rescanBtn.disabled = false;
         }
@@ -9988,7 +10009,7 @@
         input.value = '';
       } catch (err) {
         statusEl.className = 'status error';
-        statusEl.textContent = 'Error: ' + err.message;
+        statusEl.textContent = 'Error: ' + friendlyErrorMessage(err);
       } finally {
         btn.disabled = false;
       }
@@ -10059,7 +10080,7 @@
         return result.costUsd;
       } catch (err) {
         payslipsStatusEl.className = 'status error';
-        payslipsStatusEl.textContent = 'Error: ' + err.message;
+        payslipsStatusEl.textContent = 'Error: ' + friendlyErrorMessage(err);
       }
     }
 
@@ -10158,7 +10179,7 @@
         renderHistoryTable(data);
       } catch (err) {
         historyListStatusEl.className = 'status error';
-        historyListStatusEl.textContent = 'Error: ' + err.message;
+        historyListStatusEl.textContent = 'Error: ' + friendlyErrorMessage(err);
       }
     }
 
@@ -10221,7 +10242,7 @@
         loadHistoryList();
       } catch (err) {
         historyListStatusEl.className = 'status error';
-        historyListStatusEl.textContent = 'Error deleting claim: ' + err.message;
+        historyListStatusEl.textContent = 'Error deleting claim: ' + friendlyErrorMessage(err);
       }
     }
 
@@ -10258,7 +10279,7 @@
         enterHistoryDetailView(data);
       } catch (err) {
         statusEl.className = 'status error';
-        statusEl.textContent = 'Error: ' + err.message;
+        statusEl.textContent = 'Error: ' + friendlyErrorMessage(err);
       }
     }
 
@@ -10506,7 +10527,7 @@
         statusEl.textContent = 'Saved.';
       } catch (err) {
         statusEl.className = 'status error';
-        statusEl.textContent = 'Error: ' + err.message;
+        statusEl.textContent = 'Error: ' + friendlyErrorMessage(err);
       } finally {
         btn.disabled = false;
       }
@@ -10542,7 +10563,7 @@
         statusEl.textContent = 'Generated.';
       } catch (err) {
         statusEl.className = 'status error';
-        statusEl.textContent = 'Error: ' + err.message;
+        statusEl.textContent = 'Error: ' + friendlyErrorMessage(err);
       } finally {
         btn.disabled = false;
       }
@@ -10634,7 +10655,7 @@
           || '<tr><td colspan="3" class="muted">No scans yet.</td></tr>';
       } catch (err) {
         adminScansStatusEl.className = 'status error';
-        adminScansStatusEl.textContent = 'Error loading cost summary: ' + err.message;
+        adminScansStatusEl.textContent = 'Error loading cost summary: ' + friendlyErrorMessage(err);
       }
     }
 
@@ -10653,7 +10674,7 @@
         renderAdminScansTable(data);
       } catch (err) {
         adminScansStatusEl.className = 'status error';
-        adminScansStatusEl.textContent = 'Error: ' + err.message;
+        adminScansStatusEl.textContent = 'Error: ' + friendlyErrorMessage(err);
       }
     }
 
@@ -10722,7 +10743,7 @@
         loadAdminScansList();
       } catch (err) {
         adminScansStatusEl.className = 'status error';
-        adminScansStatusEl.textContent = 'Error deleting claim: ' + err.message;
+        adminScansStatusEl.textContent = 'Error deleting claim: ' + friendlyErrorMessage(err);
       }
     }
 
