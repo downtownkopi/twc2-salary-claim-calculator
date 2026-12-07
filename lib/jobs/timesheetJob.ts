@@ -209,16 +209,6 @@ export async function runProcessJob(
 
     const timeEntries: TimeEntry[] = [];
     const restDays: RestDay[] = [];
-    // Dates where the source page had SOME mark but no clock times/hours/rest-day code could be
-    // determined (e.g. "no work"/"no"/"break" written in place of real times) — these get a
-    // default 08:00-17:00 shift in timeEntries below (not restDay:true — a genuine rest day/public
-    // holiday with no timing is the only case that should render blank), but buildReviewRows'
-    // own per-row notes logic (implausible/noBreak/multi-shift) has no way to know this shift was
-    // fabricated rather than scanned — so the note is stashed here and reattached to the matching
-    // reviewRow by date right after buildReviewRows runs.
-    const unclearMarkDefaults: { date: string; note: string }[] = [];
-    const DEFAULT_SHIFT_CLOCK_IN = 800;
-    const DEFAULT_SHIFT_CLOCK_OUT = 1700;
     // Days where the source page recorded a total hours-worked(+OT) figure with no FULL clock-time
     // pair — either lib/ocr.ts's PageDataModel "hours_total" (no clock times at all), or a partial
     // clock reading (e.g. a start time with no end time) alongside a separately-stated OT figure.
@@ -718,28 +708,18 @@ export async function runProcessJob(
                 continue;
             }
             if (!entry.times || entry.times.length === 0) {
-                timeEntries.push({
-                    date: new Date(entryYear, entry.month - 1, entry.day),
-                    clockIn: DEFAULT_SHIFT_CLOCK_IN,
-                    clockOut: DEFAULT_SHIFT_CLOCK_OUT,
-                    source,
-                    guessed: true,
-                    noBreak: false,
-                    breakHours: null,
-                    bbox: entry.bbox,
-                });
-                unclearMarkDefaults.push({
-                    date: entryDate,
-                    note: entry.notes
-                        ? `unclear mark (${entry.notes}) — no clock times found, defaulted to 08:00–17:00, please verify`
-                        : "unclear mark — no clock times found, defaulted to 08:00–17:00, please verify",
-                });
-                warnings.push({
-                    source,
-                    reason: `day=${entry.day} month=${entry.month}: has a mark but no clock times/hours/leave-code could be determined${entry.notes ? ` (${entry.notes})` : ""} — defaulted to 08:00-17:00, please verify against the source PDF`,
-                    category: "flagged_review",
-                    date: entryDate,
-                });
+                // A mark (circle, checkmark, dash, unclear notation, ...) with no actual readable
+                // clock time/hours/leave-code is NOT evidence of a worked day — the general rule is
+                // we never add a date's entry unless there's a real timing (or an explicit rest/
+                // leave marking) for it, same as a genuinely blank box. Used to fabricate a
+                // DEFAULT_SHIFT_CLOCK_IN/OUT "guessed" row here, which looked like a confidently
+                // scanned shift rather than what it actually was — pure invention. Pushing nothing
+                // leaves this date uncovered, same as a truly blank box — it surfaces via the final
+                // coverage check below (a plain "no entry anywhere, please check the source PDF"
+                // missing_data warning) and gets the SAME treatment a blank date already gets
+                // client-side: confirmed as a rest day if it falls on the worker's declared weekly
+                // rest day (public/index.html's detectAndInsertMissingDays), otherwise left for the
+                // caseworker to fill in by hand — never a silently-assumed workday either way.
                 continue;
             }
             if (entry.times.length % 2 !== 0) {
@@ -855,28 +835,12 @@ export async function runProcessJob(
                 });
             }
         } else {
-            timeEntries.push({
-                date: new Date(pageYear, entry.month - 1, entry.day),
-                clockIn: DEFAULT_SHIFT_CLOCK_IN,
-                clockOut: DEFAULT_SHIFT_CLOCK_OUT,
-                source,
-                guessed: true,
-                noBreak: false,
-                breakHours: null,
-                bbox: null,
-            });
-            unclearMarkDefaults.push({
-                date: entryDate,
-                note: entry.notes
-                    ? `roster match, unclear time (${entry.notes}) — no clock times found, defaulted to 08:00–17:00, please verify`
-                    : "roster match, unclear actual time in/out — no clock times found, defaulted to 08:00–17:00, please verify",
-            });
-            warnings.push({
-                source,
-                reason: `day=${entry.day} month=${entry.month}: target worker matched on the roster, but actual time in/out could not be determined — defaulted to 08:00-17:00, please verify against the source PDF`,
-                category: "flagged_review",
-                date: entryDate,
-            });
+            // Matched on the roster for this date, but actual time in/out couldn't be read — same
+            // "don't fabricate a shift" principle as applyParsedEntries' own unclear-mark case:
+            // pushing nothing leaves this date uncovered, surfacing via the final coverage check
+            // (missing_data) and getting the same declared-rest-day/manual-fill treatment a
+            // genuinely blank date already gets, instead of a confidently-labeled fake 08:00-17:00
+            // guess.
         }
     }
 
@@ -1192,8 +1156,48 @@ export async function runProcessJob(
                         }
                         const disagreement = detectInterpretationDisagreement(attempts);
                         if (disagreement) pageInterpretationDisagreement.set(source, disagreement);
-                        const { entries, warnings: w } = reconcileAttempts(attempts, source, !usedFallbackRecovery, pageYear, true);
+                        const { entries: reconciled, warnings: w } = reconcileAttempts(attempts, source, !usedFallbackRecovery, pageYear, true);
                         warnings.push(...w);
+
+                        // Same verification pass the legacy band-based path already runs (see its own
+                        // call to verifyDatesOnPage further below) — strict cross-attempt unanimity
+                        // only catches DISAGREEMENT, not the model confidently, consistently
+                        // hallucinating the same fabricated/pattern-completed date on every attempt
+                        // (confirmed live: a genuinely blank/rest-day row sitting next to several real
+                        // populated rows repeatedly got the SAME wrong non-blank reading across 3
+                        // separately-worded prompt attempts). One extra focused call per page — not
+                        // per date — asks specifically whether each candidate date's row actually has
+                        // real content on the page, against the full uncropped image, and drops
+                        // anything not confirmed rather than trusting transcription alone. Was
+                        // previously only wired into the legacy path; the agentic path (this app's
+                        // default) never got it.
+                        let entries = reconciled;
+                        const candidates = reconciled
+                            .filter((e): e is ParsedEntry & { day: number; month: number } => e.day !== null && e.month !== null)
+                            .map(e => ({ day: e.day, month: e.month }));
+                        if (candidates.length > 0) {
+                            try {
+                                const { confirmed, cost } = await verifyDatesOnPage(pageImage, candidates, timesheetModel, signal);
+                                addCost(timesheetModel, cost);
+                                markModelUsed(source, timesheetModel);
+                                entries = reconciled.filter(e => {
+                                    if (e.day === null || e.month === null) return true; // let existing validation handle it
+                                    const isConfirmed = confirmed.has(`${e.month}-${e.day}`);
+                                    if (!isConfirmed) {
+                                        warnings.push({
+                                            source,
+                                            reason: `day=${e.day} month=${e.month}: failed page-level verification (no genuine row found for this date on a full-page recheck) — dropped, please check the source PDF for this date directly`,
+                                            category: "dropped_disagreement",
+                                            date: `${pageYear}-${String(e.month).padStart(2, "0")}-${String(e.day).padStart(2, "0")}`,
+                                        });
+                                    }
+                                    return isConfirmed;
+                                });
+                            } catch (e: any) {
+                                warnings.push({ source, reason: `date verification pass failed (${e.message}) — entries for this page were NOT independently verified, please review carefully`, category: "scan_quality" });
+                            }
+                        }
+
                         applyParsedEntries(entries, source, pageYear);
                         return;
                     }
@@ -1372,31 +1376,10 @@ export async function runProcessJob(
                             }
                         } else {
                             // Matched the worker, but couldn't resolve a usable actual time in/out —
-                            // defaulted to 08:00-17:00 (same convention as an "unclear mark" in the
-                            // normal path above) so the date isn't silently missing, rather than
-                            // vanishing with no trace.
-                            timeEntries.push({
-                                date: new Date(pageYear, entry.month - 1, entry.day),
-                                clockIn: DEFAULT_SHIFT_CLOCK_IN,
-                                clockOut: DEFAULT_SHIFT_CLOCK_OUT,
-                                source,
-                                guessed: true,
-                                noBreak: false,
-                                breakHours: null,
-                                bbox: null,
-                            });
-                            unclearMarkDefaults.push({
-                                date: entryDate,
-                                note: entry.notes
-                                    ? `roster match, unclear time (${entry.notes}) — no clock times found, defaulted to 08:00–17:00, please verify`
-                                    : "roster match, unclear actual time in/out — no clock times found, defaulted to 08:00–17:00, please verify",
-                            });
-                            warnings.push({
-                                source,
-                                reason: `day=${entry.day} month=${entry.month}: target worker matched on the roster, but actual time in/out could not be determined — defaulted to 08:00-17:00, please verify against the source PDF`,
-                                category: "flagged_review",
-                                date: entryDate,
-                            });
+                            // pushing nothing leaves this date uncovered, same "don't fabricate a
+                            // shift" principle as applyParsedEntries' own unclear-mark case, surfacing
+                            // via the final coverage check (missing_data) instead of a confidently-
+                            // labeled fake 08:00-17:00 guess.
                         }
                     }
                     return;
@@ -1655,36 +1638,11 @@ export async function runProcessJob(
                         continue;
                     }
                     if (!entry.times || entry.times.length === 0) {
-                        // The model DID report a row for this date (buildPrompt above only omits a
-                        // date entirely when its row is genuinely blank) — it just couldn't map it to
-                        // clock times, an hours figure, or a recognized rest_day/leave mark (e.g. a
-                        // bare presence tick, or something illegible). Still counts as "this date was
-                        // purposefully accounted for on the source document", so it's defaulted to a
-                        // normal 08:00-17:00 workday (not restDay:true — that's reserved for a
-                        // genuine rest day/public holiday with no timing expected) with a note
-                        // flagging it for verification, same as the agentic path above.
-                        timeEntries.push({
-                            date: new Date(pageYear, entry.month - 1, entry.day),
-                            clockIn: DEFAULT_SHIFT_CLOCK_IN,
-                            clockOut: DEFAULT_SHIFT_CLOCK_OUT,
-                            source,
-                            guessed: true,
-                            noBreak: false,
-                            breakHours: null,
-                            bbox: entry.bbox,
-                        });
-                        unclearMarkDefaults.push({
-                            date: entryDate,
-                            note: entry.notes
-                                ? `unclear mark (${entry.notes}) — no clock times found, defaulted to 08:00–17:00, please verify`
-                                : "unclear mark — no clock times found, defaulted to 08:00–17:00, please verify",
-                        });
-                        warnings.push({
-                            source,
-                            reason: `day=${entry.day} month=${entry.month}: has a mark but no clock times/hours/leave-code could be determined${entry.notes ? ` (${entry.notes})` : ""} — defaulted to 08:00-17:00, please verify against the source PDF`,
-                            category: "flagged_review",
-                            date: entryDate,
-                        });
+                        // A mark with no actual readable clock time/hours/leave-code is NOT evidence
+                        // of a worked day — same "never add a date's entry unless there's a real
+                        // timing" principle as the agentic path above. Pushing nothing leaves this
+                        // date uncovered, surfacing via the final coverage check (missing_data)
+                        // instead of a fabricated, confidently-labeled 08:00-17:00 guess.
                         continue;
                     }
                     if (entry.times.length % 2 !== 0) {
@@ -1885,15 +1843,6 @@ export async function runProcessJob(
     // this is the editable seed for the human-review step in the browser. Nothing gets written to
     // the spreadsheet until the reviewer submits their (possibly corrected) rows to /api/generate.
     const reviewRows = buildReviewRows(timeEntries, restDays, standardBreakHours, hoursEntries);
-
-    // buildReviewRows computes its own `notes` per row (implausible/noBreak/multi-shift) with no
-    // way to know a single-shift row's 08:00-17:00 was fabricated rather than scanned — reattach
-    // the real "unclear mark, defaulted" explanation here so it still shows under the row (same
-    // .row-notes rendering every other note uses, see public/index.html's appendReviewRow).
-    for (const { date, note } of unclearMarkDefaults) {
-        const row = reviewRows.find(r => r.date === date && !r.restDay);
-        if (row) row.notes = note;
-    }
 
     // A day is "covered" once it has a review row at all (worked or rest day) — this is a
     // pre-generate PREVIEW of coverage, not the final word (fillTimesheetFromRows does its own

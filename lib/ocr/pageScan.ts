@@ -1,4 +1,5 @@
 import { sendVisionRequest, extractJsonBlock, PRIMARY_VISION_MODEL } from "./visionClient";
+import { cropRegion } from "./images";
 
 /**
  * Scans one timesheet page image with a per-row transcription prompt.
