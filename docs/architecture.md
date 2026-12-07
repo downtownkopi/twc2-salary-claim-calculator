@@ -12,7 +12,7 @@ flowchart TD
         PREVIEW[Pre-submit staging grid<br/>rotate / exclude pages before scanning]
         POLL[Poll job status<br/>render pages as they finish]
         REVIEW[Review UI<br/>edit any row, hover → source highlight]
-        EXPORT_UI[Export: fill calculation.xltx,<br/>Worker Personal Details DOCX/PDF]
+        EXPORT_UI[Export: Worker Personal Details DOCX/PDF]
         UP --> PREVIEW --> SUBMIT[POST /api/process etc.]
     end
 
@@ -42,7 +42,7 @@ flowchart TD
         ATT1 & ATT2 & ATT3 --> AGENT["Agentic loop (timesheet default)<br/>lib/ocr/agentLoop.ts — tools:<br/>cropRegion, getTargetWorker,<br/>describeShape, emitRows(+tableAnchor),<br/>flagForHuman"]
         AGENT --> VISION["sendVisionRequestWithTools /<br/>sendVisionRequest (lib/ocr/visionClient.ts)"]
         IPA_CLASSIFY["classifyIpaPage — picks the right page<br/>of a multi-page IPA upload"] --> VISION
-        VISION -->|"OpenRouter API"| MODEL[("xiaomi/mimo-v2.5<br/>vision-language model")]
+        VISION -->|"OpenRouter API"| MODEL[("xiaomi/mimo-v2.6-flash<br/>vision-language model")]
     end
 
     VISION -.->|traced| LS[(LangSmith)]
@@ -130,7 +130,7 @@ concurrency-limited page runner).
   also optionally reporting `tableAnchor`, a few calibration points used to geometrically place the
   row-highlight box) or `flagForHuman`.
 - **Transport**: every vision call funnels through `sendVisionRequest`/`sendVisionRequestWithTools`
-  (`lib/ocr/visionClient.ts`) → OpenRouter → `xiaomi/mimo-v2.5`. All calls are wrapped in
+  (`lib/ocr/visionClient.ts`) → OpenRouter → `xiaomi/mimo-v2.6-flash`. All calls are wrapped in
   LangSmith's `traceable()` when `LANGSMITH_API_KEY`/`_TRACING` are set.
 
 ### Reconciliation — `lib/reconcile.ts`
@@ -213,6 +213,6 @@ but unused (see "Notable things not currently wired up" above) — removed from 
 | Service | Purpose |
 |---|---|
 | **OpenRouter** | Hosted gateway/router to the actual vision-language model doing every page read — chosen for model flexibility without juggling multiple providers' own SDKs/keys directly |
-| **`xiaomi/mimo-v2.5`** (via OpenRouter) | The vision-language model itself — reads every page image and answers in structured JSON/tool calls |
+| **`xiaomi/mimo-v2.6-flash`** (via OpenRouter) | The vision-language model itself — reads every page image and answers in structured JSON/tool calls |
 | **LangSmith** | Hosted tracing dashboard — every vision call's prompt, response, latency, and cost, visible per-run; opt-in via `LANGSMITH_API_KEY`/`_TRACING`/`_ENDPOINT`/`_PROJECT` |
 | **TWC2 SSO** (`camans.twc2.org.sg`) | Not called directly by this app — it's the login system whose shared JWT cookie (`.twc2.org.sg`) this app verifies, so a caseworker already signed into the main case-management system doesn't need a second login |

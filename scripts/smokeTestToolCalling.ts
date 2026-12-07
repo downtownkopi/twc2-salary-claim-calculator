@@ -1,5 +1,5 @@
 // Throwaway smoke test — NOT part of the shipped pipeline. Confirms, before any agent-loop code
-// is written, that xiaomi/mimo-v2.5 on OpenRouter (a) actually emits tool_calls under both
+// is written, that the active vision model on OpenRouter (a) actually emits tool_calls under both
 // toolChoice "auto" and "required" instead of answering in prose, and (b) honors an image
 // attached inside a tool-result follow-up turn (needed for the agent loop's cropRegion tool).
 // Run: node --require tsx/cjs --env-file=.env scripts/smokeTestToolCalling.ts
@@ -7,8 +7,9 @@ import { OpenRouter } from "@openrouter/sdk";
 import { readFile } from "fs/promises";
 import sharp from "sharp";
 import { pdf } from "pdf-to-img";
+import { PRIMARY_VISION_MODEL } from "../lib/ocr/visionClient";
 
-const MODEL = "xiaomi/mimo-v2.5";
+const MODEL = PRIMARY_VISION_MODEL;
 
 async function getSamplePageBase64(): Promise<string> {
     const pdfPath = "sample-data/137X/137X_Timesheets.pdf";

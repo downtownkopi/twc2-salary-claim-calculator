@@ -21,10 +21,9 @@ used — it assists a claim, it doesn't decide one.
 2. **Preview** — thumbnails for rotation/page-exclusion checks before the real scan runs.
 3. **Process** — a vision model reads each page; timesheet pages are scanned 3x independently and
    cross-checked before being trusted (see below).
-4. **Review** — results stream in page-by-page; caseworker edits any row. Edited pages are
-   auto-saved as raw-vs-corrected pairs for future model tuning ([Feedback loop](#feedback-loop)).
-5. **Export** — reviewed rows fill `calculation.xltx`; a Worker Personal Details breakdown exports
-   as DOCX/PDF.
+4. **Review** — results stream in page-by-page; caseworker edits any row, with every dollar figure
+   computed client-side off the reviewed rows.
+5. **Export** — a Worker Personal Details breakdown exports as DOCX/PDF.
 
 ```mermaid
 flowchart LR
@@ -59,21 +58,15 @@ it finishes.
 reference material on the Act's overtime/rest-day/public-holiday pay rules and gazetted holiday
 dates. Not yet wired into automatic dollar calculations — tracked as future work.
 
-## Feedback loop
-
-Any page a caseworker edits gets auto-saved (image + raw model reading + corrected version) to
-Cloud Storage/Firestore (`lib/feedback.ts`) — no manual flagging needed. Best-effort; a storage
-failure here never blocks the caseworker's actual work. Builds a ground-truth corpus for future
-prompt/model tuning.
-
 ## Models used
 
-All extraction goes through `sendVisionRequest` (`lib/ocr/visionClient.ts`), calling
-**`xiaomi/mimo-v2.5`** via [OpenRouter](https://openrouter.ai) — chosen over
-`qwen3-vl-32b-instruct` and `gemini-2.5-flash` on the hardest real cases, at roughly half
-`gemini-2.5-flash`'s cost. A separate `FALLBACK_VISION_MODEL` constant exists for
-date-verification escalation but currently points at the same model (no-op until repointed).
-Calls are traced via [LangSmith](https://smith.langchain.com) when configured.
+All extraction goes through `sendVisionRequest`/`sendVisionRequestWithTools`
+(`lib/ocr/visionClient.ts`), calling **`xiaomi/mimo-v2.6-flash`** (`PRIMARY_VISION_MODEL`) via
+[OpenRouter](https://openrouter.ai) by default — see that file's own comments for the model-choice
+history (why v2.5 was dropped, what was compared against what, and why). `FALLBACK_VISION_MODEL`
+(`qwen/qwen3-vl-235b-a22b-instruct`) is a genuinely different model, escalated to only when every
+agreeing primary-model attempt returns zero rows. Calls are traced via
+[LangSmith](https://smith.langchain.com) when configured.
 
 ## Architecture
 
@@ -86,9 +79,12 @@ flowchart LR
         DOCX[workerDetailsDocx/Pdf.ts]
     end
     OCR -->|vision requests| OR[OpenRouter]
-    Server --> GCS[(Cloud Storage +<br/>Firestore)]
+    Server --> DB[(local SQLite —<br/>data/history.sqlite)]
     Server --> LS[LangSmith]
 ```
+
+See `docs/architecture.md` for the full end-to-end diagram and a purpose-by-purpose breakdown of
+every library/cloud service this app actually uses.
 
 Sits behind an SSO gate keyed off `camans.twc2.org.sg`'s login (shared JWT cookie on
 `.twc2.org.sg`) — a caseworker signed into the main case-management system doesn't need to log in
@@ -106,9 +102,5 @@ npm run server   # loads .env, runs on :3002 by default
 | `OPENROUTER_API_KEY` | yes | Vision model calls |
 | `JWT_ACCESS_TOKEN_SECRET` | yes | Verifying the shared SSO cookie |
 | `LANGSMITH_API_KEY`/`_TRACING`/`_ENDPOINT`/`_PROJECT` | no | Tracing |
-| `FLAGGED_PAGES_BUCKET` | no | Feedback-loop bucket (default `twc2-ai-flagged-pages`) |
 | `DISABLE_SSO` | no | `true` skips the SSO gate locally (non-production only) |
 | `PORT` | no | Defaults to `3002` |
-
-GCS/Firestore credentials come from the Cloud Run service account in production, or
-`gcloud auth application-default login` locally.
