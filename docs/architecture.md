@@ -165,15 +165,17 @@ only export format that actually exists today (see below).
 
 ## Notable things *not* currently wired up
 
-- `@google-cloud/firestore`/`@google-cloud/storage` are declared as dependencies (and an older
-  README draft describes a feedback-loop corpus built on them), but nothing in `lib/` or
-  `server.ts` currently imports or uses them — there is no live feedback-loop/flagged-pages
-  persistence today, only the local SQLite history above.
-- `exceljs`/`jszip` are likewise declared but unused — there is no `calculation.xltx` spreadsheet
-  template anywhere in this repo, and no code path (client or server) fills one, despite an older
-  README draft describing that as the export format. `lib/xlsx.ts`, despite its filename, contains
-  no spreadsheet file I/O at all — it's pure business logic (`ReviewRow`/`WarningCategory` types,
-  `buildReviewRows`). The DOCX/PDF Worker Personal Details document above is the only real export.
+- An older README draft describes a feedback-loop corpus (flagged-page images + raw/corrected
+  reading pairs) persisted to Firestore/Cloud Storage — no live code path for this exists today,
+  only the local SQLite history described above. The `@google-cloud/firestore`/`@google-cloud/storage`
+  packages this would have needed were removed from `package.json` (confirmed unused anywhere in
+  `lib/`/`server.ts`) rather than left as dead weight.
+- Similarly, an older README draft describes filling a `calculation.xltx` spreadsheet template as
+  the export format — no such template exists anywhere in this repo, and no code path (client or
+  server) fills one. `lib/xlsx.ts`, despite its filename, contains no spreadsheet file I/O at all —
+  it's pure business logic (`ReviewRow`/`WarningCategory` types, `buildReviewRows`). The DOCX/PDF
+  Worker Personal Details document above is the only real export. `exceljs`/`jszip` (which this
+  would have needed) were likewise removed from `package.json`.
 
 ## Tools, libraries, and cloud services
 
@@ -193,10 +195,9 @@ only export format that actually exists today (see below).
 | `piscina` | Worker-thread pool — runs PDF-to-image rendering (`lib/ocr/pdfRenderWorker.ts`) off the main event loop so it doesn't block request handling during a large batch | ✅ |
 | `docx` | Generates the Worker Personal Details `.docx` export (`lib/workerDetailsDocx.ts`) | ✅ |
 | `pdfkit` | Generates the Worker Personal Details `.pdf` export (`lib/workerDetailsPdf.ts`) | ✅ |
-| `@google-cloud/firestore` | Declared for a feedback-loop corpus described in an older README draft | ❌ unused |
-| `@google-cloud/storage` | Declared for the same feedback-loop corpus (flagged-page image storage) | ❌ unused |
-| `exceljs` | Declared, presumably for filling a spreadsheet export template | ❌ unused |
-| `jszip` | Declared, likely a transitive need for the same planned spreadsheet export | ❌ unused |
+
+`@google-cloud/firestore`, `@google-cloud/storage`, `exceljs`, and `jszip` were previously declared
+but unused (see "Notable things not currently wired up" above) — removed from `package.json`.
 
 ### Dev dependencies
 

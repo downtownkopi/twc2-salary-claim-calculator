@@ -13,16 +13,12 @@
     "eval": "node --require tsx/cjs --env-file=.env scripts/eval.ts"
   },
   "dependencies": {
-    "@google-cloud/firestore": "^8.7.0",
-    "@google-cloud/storage": "^7.21.0",
     "@openrouter/sdk": "^0.13.25",
     "better-sqlite3": "^13.0.3",
     "cookie-parser": "^1.4.7",
     "docx": "^9.7.1",
-    "exceljs": "^4.4.0",
     "express": "^5.2.1",
     "jsonwebtoken": "^9.0.3",
-    "jszip": "^3.10.1",
     "langsmith": "^0.8.11",
     "multer": "^2.2.0",
     "pdf-to-img": "^6.2.0",
