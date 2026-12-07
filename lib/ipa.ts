@@ -136,6 +136,39 @@ function fixFinDigitB(fin: string | null): string | null {
     return fin[0] + middle + fin[fin.length - 1];
 }
 
+// A real-world IPA upload is frequently multi-page (a cover sheet, the actual IPA terms page,
+// sometimes an annex/addendum) — only ONE page's worth of fields is ever extracted
+// (extractIpaFields below is a single-page pass), so the caller needs to know WHICH page actually
+// carries the declared terms rather than blindly defaulting to page 1. Deliberately the same cheap
+// single-shot classification pattern as lib/ocr/pageScan.ts's extractPageContext (one short,
+// deterministic read, not the full extraction prompt) — this only answers "is this the right
+// page", it does not extract any field itself.
+/**
+ * Cheaply classifies whether a page is the one actually carrying an IPA's declared employment
+ * terms (worker/employer identity, salary, rates, WP validity), as opposed to a cover sheet, a
+ * signature-only page, an annex, or an unrelated document.
+ *
+ * @param base64Image - The page image, base64-encoded (no data URL prefix).
+ * @returns Whether this page is the IPA terms page, and this call's cost in USD.
+ */
+export async function classifyIpaPage(base64Image: string): Promise<{ isIpaPage: boolean; cost: number }> {
+    const prompt = `Look at this ENTIRE page. It may be one page of a multi-page upload that also includes a cover sheet, a signature/annex page, or unrelated documents.
+
+Does THIS SPECIFIC page contain a Singapore Ministry of Manpower (MOM) In-Principle Approval (IPA) letter's actual DECLARED EMPLOYMENT TERMS — things like the Work Permit holder's name/FIN, the employer's name, basic monthly salary, allowances/deductions, working hours/days, or Work Permit validity dates? Answer true only if at least SOME of these concrete terms are actually printed/stated on this page. Answer false for a cover sheet, a page with only a logo/letterhead and no terms, a signature-only page, a blank page, or a page that is clearly a different, unrelated document entirely.
+
+Output ONLY a JSON object: {"isIpaPage": boolean}. No markdown fences, no other text.`;
+    const { content, cost } = await sendVisionRequest(base64Image, prompt, 0, 42, 300);
+    try {
+        const parsed = JSON.parse(extractJsonBlock(content));
+        return { isIpaPage: parsed.isIpaPage !== false, cost };
+    } catch {
+        // A malformed classification response shouldn't block IPA processing entirely — fall back
+        // permissively (assume it IS the terms page) so the caller's own page-order fallback still
+        // has something to work with instead of silently losing this page from consideration.
+        return { isIpaPage: true, cost };
+    }
+}
+
 // Single deterministic pass (temperature 0), no multi-attempt reconciliation — unlike a dense
 // handwritten timesheet table, an IPA is one MOM-issued, mostly-printed page with a small,
 // well-labeled set of fields, so the row-repetition/pattern-completion failure mode that

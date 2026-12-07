@@ -15,7 +15,7 @@ import {
 } from "../ocr";
 import { buildReviewRows, MONTH_ABBR, type TimeEntry, type FillWarning, type RestDay } from "../xlsx";
 import { reconcileAttempts, reconcileRosterAttempts, reconcileGridAttempts, coerceBbox, type ParsedEntry, type RosterPageAttempt, type RosterRow, type RosterReconciledEntry, type GridPageAttempt } from "../reconcile";
-import { extractIpaFields, type IpaFields } from "../ipa";
+import { extractIpaFields, classifyIpaPage, type IpaFields } from "../ipa";
 import { buildPrompt } from "../timesheetPrompt";
 import { buildRosterPrompt } from "../rosterPrompt";
 import { runAgentLoop, type AgentEvent, type AgentLoopResult, type ShapeFamily } from "../ocr/agentLoop";
@@ -338,15 +338,41 @@ export async function runProcessJob(
                 }
                 // The IPA upload can be multi-page (a cover sheet, the actual approval page, maybe an
                 // annex) — only ONE page is ever actually extracted from (extractIpaFields below is a
-                // single-document pass), so the first page the caseworker hasn't dropped in staging
-                // (public/index.html's IPA staging grid, same "attach then delete the pages you don't
-                // need" pattern the pdfs staging grid already has) is the one used. Defaults to page 0
-                // when nothing was excluded, same as before this page-picker existed.
-                let pageIdx = 0;
-                while (excludedIpaPages.has(pageIdx) && pageIdx < images.length) pageIdx++;
-                if (pageIdx >= images.length) {
+                // single-document pass). The caseworker can already remove pages they don't want
+                // scanned in the pre-submit staging grid; among whatever's left, a cheap per-page
+                // classification (classifyIpaPage) picks the first one that actually looks like the
+                // terms page, rather than blindly assuming page order puts it first. Skipped entirely
+                // for the overwhelmingly common single-page case — no reason to spend an extra call
+                // deciding between one candidate.
+                const candidateIndices: number[] = [];
+                for (let i = 0; i < images.length; i++) {
+                    if (!excludedIpaPages.has(i)) candidateIndices.push(i);
+                }
+                if (candidateIndices.length === 0) {
                     ipaWarning = "every page of the IPA file was removed in the staging step — nothing left to scan";
                     return null;
+                }
+                let pageIdx = candidateIndices[0];
+                if (candidateIndices.length > 1) {
+                    const classifications = await Promise.all(
+                        candidateIndices.map(async i => {
+                            try {
+                                const { isIpaPage, cost } = await classifyIpaPage(await images.get(i));
+                                addCost(PRIMARY_VISION_MODEL, cost);
+                                return { i, isIpaPage };
+                            } catch {
+                                // A failed classification call shouldn't eliminate this page from
+                                // consideration — treat it the same as "inconclusive" (see
+                                // classifyIpaPage's own permissive fallback) rather than as a hard "no".
+                                return { i, isIpaPage: true };
+                            }
+                        })
+                    );
+                    const matched = classifications.find(c => c.isIpaPage);
+                    pageIdx = matched ? matched.i : candidateIndices[0];
+                    if (!matched) {
+                        ipaWarning = "none of the IPA file's pages were confidently identified as the terms page — used the first page, please verify";
+                    }
                 }
                 const rawPage = await images.get(pageIdx);
                 const rotationDeg = rotations.ipa?.[String(pageIdx)];
