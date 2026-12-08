@@ -1184,10 +1184,23 @@ export async function runProcessJob(
                                     if (e.day === null || e.month === null) return true; // let existing validation handle it
                                     const isConfirmed = confirmed.has(`${e.month}-${e.day}`);
                                     if (!isConfirmed) {
+                                        // "missing_data", not "dropped_disagreement" — this isn't a
+                                        // disputed reading (something real but illegible/contested,
+                                        // which SHOULD block the client's auto-insert-a-blank-row pass
+                                        // from overwriting it), it's an independently CONFIRMED
+                                        // absence: the page-level recheck found no genuine content
+                                        // here at all. Using "missing_data" lets public/index.html's
+                                        // detectAndInsertMissingDays (which only ever excludes
+                                        // non-missing_data warnings from its auto-insert pass) treat
+                                        // this exactly like any other genuinely blank date — auto-
+                                        // confirmed as a rest day if it falls on the declared weekly
+                                        // rest day/a public holiday, otherwise inserted as a blank,
+                                        // editable placeholder — rather than silently vanishing with
+                                        // nothing but a collapsed "couldn't be read" note.
                                         warnings.push({
                                             source,
                                             reason: `day=${e.day} month=${e.month}: failed page-level verification (no genuine row found for this date on a full-page recheck) — dropped, please check the source PDF for this date directly`,
-                                            category: "dropped_disagreement",
+                                            category: "missing_data",
                                             date: `${pageYear}-${String(e.month).padStart(2, "0")}-${String(e.day).padStart(2, "0")}`,
                                         });
                                     }
@@ -1509,10 +1522,15 @@ export async function runProcessJob(
                             if (e.day === null || e.month === null) return true; // let existing validation handle it
                             const isConfirmed = confirmed.has(`${e.month}-${e.day}`);
                             if (!isConfirmed) {
+                                // "missing_data", not "dropped_disagreement" — see the agentic path's
+                                // identical verification call above for why: this is a CONFIRMED
+                                // absence, not a disputed-but-real reading, so it must stay eligible
+                                // for public/index.html's auto-insert-a-blank-row pass instead of
+                                // being excluded by it.
                                 warnings.push({
                                     source,
                                     reason: `day=${e.day} month=${e.month}: failed page-level verification (no genuine row found for this date on a full-page recheck) — dropped, please check the source PDF for this date directly`,
-                                    category: "dropped_disagreement",
+                                    category: "missing_data",
                                     date: `${pageYear}-${String(e.month).padStart(2, "0")}-${String(e.day).padStart(2, "0")}`,
                                 });
                             }
