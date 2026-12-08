@@ -849,11 +849,11 @@ app.put("/api/claims/:groupId", express.json({ limit: "5mb" }), (req, res) => {
     const authedUser = getAuthedUser(req);
     const userId = authedUser.id;
     const rawTypes = req.body?.types;
-    const perTypeRows: Partial<Record<ScanType, { rows: unknown[]; ipa?: unknown }>> = {};
+    const perTypeRows: Partial<Record<ScanType, { rows: unknown[]; ipa?: unknown; ipaImage?: unknown }>> = {};
     if (rawTypes && typeof rawTypes === "object") {
         for (const [scanType, edit] of Object.entries(rawTypes)) {
             if (edit && typeof edit === "object" && Array.isArray((edit as any).rows)) {
-                perTypeRows[scanType as ScanType] = { rows: (edit as any).rows, ipa: (edit as any).ipa };
+                perTypeRows[scanType as ScanType] = { rows: (edit as any).rows, ipa: (edit as any).ipa, ipaImage: (edit as any).ipaImage };
             }
         }
     }

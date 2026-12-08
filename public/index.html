@@ -2326,6 +2326,11 @@
     // the save silently dropping them just because the history "Save changes" flow only reads the
     // 7 fields actually shown in the editable grid.
     let currentIpa = null;
+    // Tracked alongside currentIpa (not just a render-time argument to renderIpaCard) so the
+    // history "Save changes" flow can persist whichever IPA image is actually on screen right now
+    // — including one just re-uploaded via the "Add/replace IPA letter" control — rather than only
+    // ever saving the numeric fields while the stored source image silently stays the old one.
+    let currentIpaImage = null;
     // Cached by recomputeMonthlyPayTotals/refreshBankSummary each time either recomputes (both are
     // already wired to fire on every relevant edit) — updateOwedVsPaidBox reads both rather than
     // recomputing them itself, so it never has to know how either total is derived. null means "not
@@ -3592,6 +3597,7 @@
       // upload is required, and a caseworker filling these in by hand still needs the same inputs
       // and the same recompute-on-edit wiring as a scanned one would get.
       currentIpa = data.ipa || null;
+      currentIpaImage = data.ipaImage || null;
       ipaPageReviewEl.style.display = 'block';
       document.getElementById('ipaPageReviewHeading').style.display = 'block';
       ipaPageReviewEl.innerHTML = renderIpaCard(data.ipaImage, data.ipa, data.ipaWarning);
@@ -7112,6 +7118,7 @@
       // same "don't blank out good data on a bad rescan" reasoning as the card itself only showing
       // blank fields on a genuine failure, not silently losing the previous values.
       if (result.ipa) currentIpa = result.ipa;
+      if (result.ipaImage) currentIpaImage = result.ipaImage;
       ipaPageReviewEl.innerHTML = renderIpaCard(result.ipaImage, result.ipa, result.ipaWarning);
       const controls = ipaPageReviewEl.querySelector('.page-rescan-controls');
       if (controls) wireIpaRescanControls(controls);
@@ -7187,7 +7194,12 @@
         applyRescannedIpa(result);
         if (result.ipa) {
           statusEl.className = 'status success';
-          statusEl.textContent = 'Scanned — fields updated above.';
+          // This only updates the live page — against a reopened claim, nothing is actually
+          // persisted until "Save changes" is clicked (same two-step shape as a live scan, where
+          // nothing is written until "Generate" is clicked either).
+          statusEl.textContent = viewingHistoryRecord
+            ? 'Scanned — fields updated above. Click "Save changes" to persist this against the claim.'
+            : 'Scanned — fields updated above.';
           input.value = '';
         } else {
           statusEl.className = 'status error';
@@ -10386,12 +10398,13 @@
       payslipPageReviewListEl.innerHTML = '';
       payslipPageReviewListEl.style.display = 'none';
       document.getElementById('payslipPageReviewListHeading').style.display = 'none';
-      // Unlike the IPA "Add more" control (still unsupported against a saved claim — re-sending/
-      // replacing the IPA letter needs its own flow, see ipaAddMoreWrap above), all 5 scan types
-      // CAN append to (or be added as a brand-new type on) an existing claim — see
+      // All 5 scan types CAN append to (or be added as a brand-new type on) an existing claim — see
       // appendFilesToCurrentClaim. Offered whenever a claim is actually editable (not an admin's
       // read-only view of someone else's), regardless of whether THIS claim already has that type.
+      // The IPA "Add/replace" control (below) is gated the same way — it also triggers a fresh scan,
+      // same "don't let an admin trigger new scans on someone else's claim" reasoning.
       const canAppendToThisClaim = !viewingAsAdminReadOnly;
+      document.getElementById('ipaAddMoreWrap').style.display = canAppendToThisClaim ? 'block' : 'none';
       document.getElementById('pdfsAddMoreWrap').style.display = canAppendToThisClaim ? 'block' : 'none';
       document.getElementById('bankStatementAddMoreWrap').style.display = canAppendToThisClaim ? 'block' : 'none';
       document.getElementById('medicalBillsAddMoreWrap').style.display = canAppendToThisClaim ? 'block' : 'none';
@@ -10504,10 +10517,17 @@
           const collector = HISTORY_ROW_COLLECTORS[scanType];
           if (!collector) continue;
           // Timesheet is the only scan type with a second editable thing (the IPA fields, next to
-          // reviewRows) — the other 4 types have nothing else editable, so `ipa` stays undefined and
-          // the server leaves their stored result untouched beyond `rows` (see server.ts's PUT
-          // route and lib/history.ts's updateClaimFields).
-          types[scanType] = { rows: collector(), ipa: scanType === 'timesheet' ? collectCurrentIpaFields() : undefined };
+          // reviewRows) — the other 4 types have nothing else editable, so `ipa`/`ipaImage` stay
+          // undefined and the server leaves their stored result untouched beyond `rows` (see
+          // server.ts's PUT route and lib/history.ts's updateClaimFields). ipaImage is sent
+          // alongside ipa so re-uploading a replacement IPA letter (the "Add/replace IPA letter"
+          // control) persists its actual source image too, not just the extracted field values —
+          // otherwise the stored image would silently keep pointing at the OLD document forever.
+          types[scanType] = {
+            rows: collector(),
+            ipa: scanType === 'timesheet' ? collectCurrentIpaFields() : undefined,
+            ipaImage: scanType === 'timesheet' ? currentIpaImage : undefined,
+          };
         }
         const notes = document.getElementById('caseNoteInput').value;
         // Sent as explicit null (not omitted) when blank — an empty Claim period field means the

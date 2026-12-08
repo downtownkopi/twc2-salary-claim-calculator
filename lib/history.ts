@@ -616,6 +616,9 @@ export function replaceScanPage(
  * id (e.g. a caseworker typing a bank transaction with no bank statement ever uploaded) — same
  * "claim gains a type with no real scan behind it" idea as `POST /api/claims/:groupId/append`'s own
  * no-existing-scan branch, just with an empty manually-built result instead of a vision call.
+ * `ipa`/`ipaImage` on the `timesheet` entry are the same "requires an existing timesheet scan"
+ * restriction — re-uploading/replacing the IPA letter against a claim with NO timesheet scan at
+ * all isn't supported (there's no scan row to attach the IPA data to).
  * @param notes - The claim's free-text case note. `undefined` leaves it untouched; an explicit
  * `null`/`''` clears it.
  * @param title - The claim's own title, independent of any scan type's own `title` column.
@@ -639,7 +642,7 @@ export function replaceScanPage(
 export function updateClaimFields(
     groupId: string,
     userId: number,
-    perTypeRows: Partial<Record<ScanType, { rows: unknown[]; ipa?: unknown }>>,
+    perTypeRows: Partial<Record<ScanType, { rows: unknown[]; ipa?: unknown; ipaImage?: unknown }>>,
     notes?: string | null,
     title?: string | null,
     claimStartDate?: string | null,
@@ -651,7 +654,7 @@ export function updateClaimFields(
 
     const txn = db.transaction(() => {
         let matchedAny = false;
-        for (const [scanType, edit] of Object.entries(perTypeRows) as [ScanType, { rows: unknown[]; ipa?: unknown }][]) {
+        for (const [scanType, edit] of Object.entries(perTypeRows) as [ScanType, { rows: unknown[]; ipa?: unknown; ipaImage?: unknown }][]) {
             let scan = scans.find(s => s.scan_type === scanType);
             if (!scan && edit && edit.rows.length > 0 && scanType !== "timesheet") {
                 const anyScan = scans[0];
@@ -670,6 +673,12 @@ export function updateClaimFields(
             const result = JSON.parse(scan.result_json) as Record<string, unknown>;
             result[field] = edit.rows;
             if (scanType === "timesheet" && edit.ipa !== undefined) result.ipa = edit.ipa;
+            // Persists a re-uploaded IPA letter's actual source image (public/index.html's "Add/
+            // replace IPA letter" control, against an already-reopened claim) alongside its
+            // extracted fields above — without this, the stored image would keep pointing at
+            // whatever document was scanned originally, even after the fields were updated from a
+            // newer one.
+            if (scanType === "timesheet" && edit.ipaImage !== undefined && edit.ipaImage !== null) result.ipaImage = edit.ipaImage;
             db.prepare(`UPDATE scans SET result_json = @resultJson WHERE id = @id`).run({ id: scan.id, resultJson: JSON.stringify(result) });
         }
 
