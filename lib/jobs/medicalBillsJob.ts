@@ -213,12 +213,13 @@ export async function runMedicalBillsJob(
     job.result = { entries, costUsd: totalCostUsd, durationMs: Date.now() - startedAt };
     job.status = "done";
     if (appendToScanId) {
+        // allowAnyOwner: true — see lib/jobs/timesheetJob.ts's identical call for why.
         appendScanPages(appendToScanId, job.userId, {
             result: job.result,
             pages: job.pages,
             costUsd: job.result.costUsd,
             durationMs: job.result.durationMs,
-        });
+        }, true);
     } else {
         persistScan({
             id: jobId,

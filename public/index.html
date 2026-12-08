@@ -2434,20 +2434,11 @@
     // enterHistoryDetailView to skip its own history.pushState, since the browser's navigation
     // already put the URL there; pushing again would duplicate the entry and break back/forward.
     let openingFromUrlSync = false;
-    // True whenever the currently-open claim does NOT belong to the logged-in caseworker (computed
-    // fresh from the fetched claim's own userId in openHistoryDetail's claimOwnedByCurrentUser
-    // check). Despite the name, this alone no longer fully determines read-only-ness for
-    // Save/notes/title — see enterHistoryDetailView's canEditSavedClaim, which also lets an admin
-    // through (server-enforced too, see updateClaimFields's allowAnyOwner). This flag's remaining,
-    // narrower job: gating canAppendToThisClaim (attaching new files/triggering new scans stays
-    // owner-only, admin or not). Independent of which list the claim was found through: your own
-    // claim is editable whether opened from your personal history list, the "All scans"
-    // cross-caseworker dashboard, or a shared ?claim= link.
-    let viewingAsAdminReadOnly = false;
     // True only when the currently-open claim was reached via the ADMIN dashboard's "View" button
     // (openAdminScanDetail) — purely routes "Back" to the admin dashboard instead of the personal
-    // history list; NOT the same thing as viewingAsAdminReadOnly (editability), which is ownership-
-    // based regardless of this flag.
+    // history list. Any claim is editable by any authenticated user regardless of which list it was
+    // found through or who owns it (server-enforced too — see updateClaimFields's/appendScanPages'/
+    // replaceScanPage's allowAnyOwner param) — only deleting a claim entirely stays owner/admin-only.
     let viewedFromAdminDashboard = false;
     // Populated once from GET /api/me on page load — gates whether the cost cards/tables/column show
     // in the "All scans" dashboard (that view itself is open to everyone; only its cost figures are
@@ -10138,7 +10129,6 @@
       document.getElementById('backToAdminDashboardBtn').style.display = 'none';
       currentHistoryScanId = null;
       currentHistoryPresentTypes = new Set();
-      viewingAsAdminReadOnly = false;
       viewedFromAdminDashboard = false;
       document.getElementById('saveHistoryChangesBtn').style.display = 'none';
       document.getElementById('caseNoteWrap').style.display = 'none';
@@ -10159,7 +10149,6 @@
       document.getElementById('backToAdminDashboardBtn').style.display = 'none';
       currentHistoryScanId = null;
       currentHistoryPresentTypes = new Set();
-      viewingAsAdminReadOnly = false;
       viewedFromAdminDashboard = false;
       document.getElementById('saveHistoryChangesBtn').style.display = 'none';
       document.getElementById('caseNoteWrap').style.display = 'none';
@@ -10259,20 +10248,13 @@
       }
     }
 
-    /** Whether any scan in a fetched claim belongs to the current user — the real ownership check, same regardless of which view (list/admin/deep link) led here. */
-    function claimOwnedByCurrentUser(data) {
-      return Object.values(data.types || {}).some(t => t.userId === currentUserId);
-    }
     /**
-     * Fetches one saved claim and renders it. Save/append/notes are shown whenever the fetched
-     * claim actually belongs to the current user — same rule everywhere (personal history list,
-     * "All scans" cross-caseworker dashboard, or a shared ?claim= link) — a claim someone else
-     * scanned is always read-only, your own is always editable, regardless of which list you found
-     * it through.
+     * Fetches one saved claim and renders it. Save/append/notes are always shown — any
+     * authenticated caseworker can edit any claim, regardless of which view (personal history list,
+     * "All scans" cross-caseworker dashboard, or a shared ?claim= link) led here or who owns it.
      * @param {string} groupId
      * @param {{fromAdminDashboard?: boolean}} [opts] - `fromAdminDashboard: true` (set only by
-     * openAdminScanDetail) only affects where the loading/error status text is shown — it does NOT
-     * affect editability.
+     * openAdminScanDetail) only affects where the loading/error status text is shown.
      */
     async function openHistoryDetail(groupId, opts) {
       // Always set here (not just by openAdminScanDetail) so a STALE true from a PRIOR admin-
@@ -10288,7 +10270,6 @@
         const res = await fetch(`/api/claims/${groupId}`);
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || `Server returned ${res.status}`);
-        viewingAsAdminReadOnly = !claimOwnedByCurrentUser(data);
         enterHistoryDetailView(data);
       } catch (err) {
         statusEl.className = 'status error';
@@ -10347,16 +10328,15 @@
       // persisted pages) instead of the live-session path that needs a real in-browser File object.
       viewingHistoryRecord = true;
       // "Back" returns to wherever this claim was actually found (admin dashboard vs personal
-      // list) — independent of editability (viewedFromAdminDashboard vs viewingAsAdminReadOnly are
-      // deliberately separate flags; see their own declarations).
+      // list) — purely a navigation concern, independent of editability (every claim is editable
+      // by any authenticated user regardless of which list it was found through).
       document.getElementById('backToFormBtn').style.display = viewedFromAdminDashboard ? 'none' : '';
       document.getElementById('backToAdminDashboardBtn').style.display = viewedFromAdminDashboard ? '' : 'none';
-      // An admin can edit/save ANY claim, not just their own (server-side enforced too — see
-      // updateClaimFields's allowAnyOwner param) — deliberately narrower than canAppendToThisClaim
-      // below, which stays owner-only: editing/correcting already-scanned data is the ask here,
-      // not granting admins the ability to attach new files/trigger new scans on someone else's
-      // claim.
-      const canEditSavedClaim = !viewingAsAdminReadOnly || isCurrentUserAdmin;
+      // Any authenticated caseworker can edit/save ANY claim now, not just their own or an admin's
+      // (server-side enforced too — see updateClaimFields's allowAnyOwner param). Deleting a claim
+      // entirely is the one action that stays owner/admin-only (see the delete handlers below) — a
+      // bigger trust decision than editing.
+      const canEditSavedClaim = true;
       document.getElementById('saveHistoryChangesBtn').style.display = canEditSavedClaim ? '' : 'none';
       document.getElementById('saveHistoryChangesStatus').textContent = '';
       document.getElementById('caseNoteWrap').style.display = canEditSavedClaim ? '' : 'none';
@@ -10399,11 +10379,10 @@
       payslipPageReviewListEl.style.display = 'none';
       document.getElementById('payslipPageReviewListHeading').style.display = 'none';
       // All 5 scan types CAN append to (or be added as a brand-new type on) an existing claim — see
-      // appendFilesToCurrentClaim. Offered whenever a claim is actually editable (not an admin's
-      // read-only view of someone else's), regardless of whether THIS claim already has that type.
-      // The IPA "Add/replace" control (below) is gated the same way — it also triggers a fresh scan,
-      // same "don't let an admin trigger new scans on someone else's claim" reasoning.
-      const canAppendToThisClaim = !viewingAsAdminReadOnly;
+      // appendFilesToCurrentClaim — regardless of whether THIS claim already has that type, or who
+      // owns it (server-side enforced too — see appendScanPages'/replaceScanPage's allowAnyOwner
+      // param). The IPA "Add/replace" control (below) is gated the same way.
+      const canAppendToThisClaim = true;
       document.getElementById('ipaAddMoreWrap').style.display = canAppendToThisClaim ? 'block' : 'none';
       document.getElementById('pdfsAddMoreWrap').style.display = canAppendToThisClaim ? 'block' : 'none';
       document.getElementById('bankStatementAddMoreWrap').style.display = canAppendToThisClaim ? 'block' : 'none';
@@ -10608,7 +10587,7 @@
     // and GET /api/admin/scans omits cost_usd entirely for a non-admin, so this isn't the real
     // security boundary, just keeps a non-admin from seeing an always-empty cost column). "View"
     // reuses the exact same detail loaders the personal history list uses (openHistoryDetail/
-    // loadXHistoryRecord), just with viewingAsAdminReadOnly set first so Save stays hidden.
+    // loadXHistoryRecord) — editable the same way regardless of whose claim it is.
     const adminScansStatusEl = document.getElementById('adminScansStatus');
     const adminScansTableEl = document.getElementById('adminScansTable');
     const adminScansTableBodyEl = document.getElementById('adminScansTableBody');
@@ -10642,7 +10621,6 @@
       document.getElementById('backToAdminDashboardBtn').style.display = 'none';
       currentHistoryScanId = null;
       currentHistoryPresentTypes = new Set();
-      viewingAsAdminReadOnly = false;
       viewedFromAdminDashboard = false;
       document.getElementById('saveHistoryChangesBtn').style.display = 'none';
       document.getElementById('caseNoteWrap').style.display = 'none';

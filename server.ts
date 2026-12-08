@@ -26,7 +26,6 @@ import { previewJobs, runPreviewJob, schedulePreviewJobCleanup, blankPreviewJob 
 import { rotateImage } from "./lib/ocr";
 import {
     ensureClaim,
-    getClaimGroup,
     getClaimGroupAny,
     getScanById,
     rehydrateImageRefs,
@@ -821,10 +820,9 @@ app.get("/api/claims/:groupId", (req, res) => {
 });
 
 // Streams one page image from a saved scan — no ownership check, same as the route above (any
-// authenticated user can view any scan's images). Keyed by the SCAN's own id (not a claim
-// groupId) — see getClaimGroup/:groupId route's own comment on why. :ref is whitelisted before
-// being joined into a path even though it's always server-generated (see persistScan's writeImage
-// helper), never taken directly off a client-controlled value.
+// authenticated user can view any scan's images). Keyed by the SCAN's own id, not a claim groupId.
+// :ref is whitelisted before being joined into a path even though it's always server-generated
+// (see persistScan's writeImage helper), never taken directly off a client-controlled value.
 app.get("/api/history/:scanId/image/:ref", (req, res) => {
     const scan = getScanById(req.params.scanId);
     if (!scan) return res.status(404).json({ error: "scan not found" });
@@ -872,9 +870,11 @@ app.put("/api/claims/:groupId", express.json({ limit: "5mb" }), (req, res) => {
     };
     const claimStartDate = parseOptionalYmdOrNull(req.body?.claimStartDate);
     const claimEndDate = parseOptionalYmdOrNull(req.body?.claimEndDate);
-    // An admin can edit/save any claim, not just their own — same cross-caseworker access the "All
-    // scans" dashboard's read side already grants (getClaimGroupAny), extended to this write path.
-    const updated = updateClaimFields(req.params.groupId, userId, perTypeRows, notes, title, claimStartDate, claimEndDate, authedUser.isAdmin);
+    // Any authenticated user can edit/save any claim, not just their own or an admin's — same
+    // cross-caseworker access the "All scans" dashboard's read side already grants
+    // (getClaimGroupAny), extended to this write path. Deleting a claim entirely stays
+    // owner/admin-only (see the DELETE route below) — a bigger trust decision than editing one.
+    const updated = updateClaimFields(req.params.groupId, userId, perTypeRows, notes, title, claimStartDate, claimEndDate, true);
     if (!updated) return res.status(404).json({ error: "claim not found" });
     res.json({ success: true });
 });
@@ -884,13 +884,13 @@ app.put("/api/claims/:groupId", express.json({ limit: "5mb" }), (req, res) => {
 // that exact prefix, see lib/history.ts's nextTitleForPrefix). The explicit, caseworker-initiated
 // counterpart to ensureClaim's own automatic once-only fill at submit time — always overwrites any
 // existing title, since a caseworker clicking "Generate ID" again (e.g. after fixing a typo) means
-// it. Owner-scoped (setClaimTitle) unless the caller is an admin — same bypass as the PUT route
-// above, since the client now shows this control to an admin editing someone else's claim too.
+// it. Open to any authenticated user, not just the owner/an admin — same bypass as the PUT route
+// above, since the client now shows this control to any caseworker editing someone else's claim.
 app.post("/api/claims/:groupId/generate-title", express.json({ limit: "1kb" }), (req, res) => {
     const authedUser = getAuthedUser(req);
     const prefix = typeof req.body?.prefix === "string" ? req.body.prefix.trim() : "";
     if (!prefix) return res.status(400).json({ error: "prefix required" });
-    const title = setClaimTitle(req.params.groupId as string, authedUser.id, prefix, authedUser.isAdmin);
+    const title = setClaimTitle(req.params.groupId as string, authedUser.id, prefix, true);
     if (title === null) return res.status(404).json({ error: "claim not found" });
     res.json({ title });
 });
@@ -912,9 +912,8 @@ app.delete("/api/claims/:groupId", async (req, res) => {
 // type the claim already has (merged into that scan's own existing rows via appendScanPages) or a
 // type it doesn't have yet (a fresh scan row, same as a normal submit, just tagged with this
 // claim's groupId instead of minting a new one). One route for all 5 scan types — `scanType` in
-// the body picks which. Owner-scoped (getClaimGroup, not getClaimGroupAny) — this is an edit-class
-// action, same trust boundary as PUT/DELETE above, explicitly NOT the open-to-every-authenticated-
-// user GET routes.
+// the body picks which. Open to any authenticated user (getClaimGroupAny), same as PUT above — an
+// edit-class action, not an owner/admin-only one like DELETE still is.
 //
 // Timesheet's append reuses runProcessJob WHOLESALE (same agentic discovery, same IPA-untouched
 // behavior since `ipaFile` is always undefined here) rather than a bespoke lighter path — appending
@@ -954,7 +953,7 @@ app.post(
         // "/api/claims/:groupId" GET/PUT/DELETE routes above) — it's always a plain string at
         // runtime for a route with no repeating segments; narrowed once here.
         const groupId = req.params.groupId as string;
-        const group = getClaimGroup(groupId, userId);
+        const group = getClaimGroupAny(groupId);
         if (!group) return res.status(404).json({ error: "claim not found" });
         const appendToScanId = group.scans.find(s => s.scan_type === scanType)?.id;
 
@@ -1058,9 +1057,10 @@ app.post(
 // anything (the original file is long gone; the stored PNG is all that's left, and all that's
 // actually needed — every scan primitive these 4 types use already operates on a rendered image
 // buffer, never the original PDF). Single request/response (no background job + polling) since
-// this is only ever ONE page's worth of vision calls, not a whole batch. Owner-scoped
-// (getClaimGroup) — an edit-class action, same trust boundary as append/PUT/DELETE above.
-// Timesheet is NOT supported here (see replaceScanPage's own comment) — Phase 5 territory.
+// this is only ever ONE page's worth of vision calls, not a whole batch. Open to any authenticated
+// user (getClaimGroupAny), same as append/PUT above — an edit-class action, not an owner/admin-only
+// one like DELETE still is. Timesheet is NOT supported here (see replaceScanPage's own comment) —
+// Phase 5 territory.
 app.post("/api/claims/:groupId/rescan-page", express.json({ limit: "1mb" }), async (req, res) => {
     const userId = getAuthedUser(req).id;
     const scanType = req.body?.scanType;
@@ -1076,7 +1076,7 @@ app.post("/api/claims/:groupId/rescan-page", express.json({ limit: "1mb" }), asy
     const pageIndex = Number(req.body?.pageIndex);
     if (!Number.isInteger(pageIndex) || pageIndex < 0) return res.status(400).json({ error: "pageIndex (non-negative integer) required" });
 
-    const group = getClaimGroup(req.params.groupId as string, userId);
+    const group = getClaimGroupAny(req.params.groupId as string);
     if (!group) return res.status(404).json({ error: "claim not found" });
     const scan = group.scans.find(s => s.scan_type === scanType);
     if (!scan) return res.status(404).json({ error: `this claim has no ${scanType} scan to rescan a page of` });
@@ -1101,7 +1101,7 @@ app.post("/api/claims/:groupId/rescan-page", express.json({ limit: "1mb" }), asy
             pageEntries,
             costUsd: result.costUsd,
             durationMs: 0,
-        });
+        }, true);
         if (!updated) return res.status(404).json({ error: "page not found on this scan" });
         res.json({ success: true });
     } catch (e: any) {

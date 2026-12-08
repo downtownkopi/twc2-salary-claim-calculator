@@ -232,12 +232,15 @@ export async function runBankStatementJob(
     job.result = { transactions, totalCredits, costUsd: totalCostUsd, durationMs: Date.now() - startedAt };
     job.status = "done";
     if (appendToScanId) {
+        // allowAnyOwner: true — see lib/jobs/timesheetJob.ts's identical call for why: the route
+        // that kicked this off already resolved the claim via getClaimGroupAny (open to any
+        // authenticated user), so the permission decision was already made before this ran.
         appendScanPages(appendToScanId, job.userId, {
             result: job.result,
             pages: job.pages,
             costUsd: job.result.costUsd,
             durationMs: job.result.durationMs,
-        });
+        }, true);
     } else {
         persistScan({
             id: jobId,

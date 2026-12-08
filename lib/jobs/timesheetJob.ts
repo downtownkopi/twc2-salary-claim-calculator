@@ -2064,11 +2064,16 @@ export async function runProcessJob(
     // result is still useful to render live, but isn't worth persisting as a "scan".
     if (job.status === "done") {
         if (appendToScanId) {
+            // allowAnyOwner: true — the route that kicked off this append (server.ts's
+            // POST /api/claims/:groupId/append) already resolved the claim via getClaimGroupAny
+            // (any authenticated user, not just its owner), so the permission decision has already
+            // been made by the time execution reaches here; re-enforcing ownership at this inner
+            // call would silently undo that for every job type whose completion lands here.
             appendScanPages(appendToScanId, job.userId, {
                 result: job.result,
                 costUsd: job.result.costUsd as number,
                 durationMs: job.result.durationMs as number,
-            });
+            }, true);
         } else {
             persistScan({
                 id: jobId,

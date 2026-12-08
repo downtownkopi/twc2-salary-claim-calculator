@@ -306,17 +306,11 @@ function scansForGroup(groupId: string, userId?: number): ScanRow[] {
         .all({ groupId, userId: userId ?? null }) as ScanRow[];
 }
 
-/** Full claim (every underlying scan row + the claims row, if one exists yet), owner-scoped. Returns `null` if nothing matches at all. */
-export function getClaimGroup(groupId: string, userId: number): { claim: ClaimRow | null; scans: ScanRow[] } | null {
-    const scans = scansForGroup(groupId, userId);
-    const claim = (db.prepare(`SELECT * FROM claims WHERE id = @groupId AND user_id = @userId`).get({ groupId, userId }) as ClaimRow | undefined) ?? null;
-    if (scans.length === 0 && !claim) return null;
-    return { claim, scans };
-}
-
 // No ownership check — mirrors the old getScanById's "any authenticated user can view" openness,
-// for the admin dashboard / the general "View" action on someone else's claim.
-/** Full claim, no ownership check — the ownership gate on edits/append/delete is unaffected. */
+// for the admin dashboard / the general "View" action on someone else's claim. Every edit-class
+// route (PUT, append, rescan-page) also resolves the claim through this now — only DELETE still
+// enforces ownership (see deleteClaim), a deliberately bigger trust decision than editing.
+/** Full claim, no ownership check. */
 export function getClaimGroupAny(groupId: string): { claim: ClaimRow | null; scans: ScanRow[] } | null {
     const scans = scansForGroup(groupId);
     const claim = (db.prepare(`SELECT * FROM claims WHERE id = @groupId`).get({ groupId }) as ClaimRow | undefined) ?? null;
@@ -497,7 +491,12 @@ const EDITABLE_FIELD_BY_SCAN_TYPE: Record<ScanType, string> = {
  * however many pages that scan already has — never restarting at 0, which would otherwise collide
  * with and silently overwrite the first already-saved page's image file.
  *
- * @returns `true` if `existingScanId` exists and is owned by `userId`, `false` otherwise.
+ * @param allowAnyOwner - True to skip the ownership check entirely (any authenticated user can
+ * append to any claim, not just its own) — the route-level trust decision (server.ts's
+ * `POST /api/claims/:groupId/append`) belongs here too since this is where the check actually
+ * happens; the route itself resolves the claim via `getClaimGroupAny` regardless of caller.
+ * @returns `true` if `existingScanId` exists (and is owned by `userId`, unless `allowAnyOwner`),
+ * `false` otherwise.
  */
 export function appendScanPages(
     existingScanId: string,
@@ -507,10 +506,11 @@ export function appendScanPages(
         pages?: { image: string; [k: string]: unknown }[];
         costUsd: number | null;
         durationMs: number | null;
-    }
+    },
+    allowAnyOwner: boolean = false
 ): boolean {
     const scan = getScanById(existingScanId);
-    if (!scan || scan.user_id !== userId) return false;
+    if (!scan || (!allowAnyOwner && scan.user_id !== userId)) return false;
 
     const existingResult = JSON.parse(scan.result_json) as Record<string, unknown>;
     const scanImagesDir = path.join(HISTORY_IMAGES_DIR, scan.id);
@@ -562,17 +562,21 @@ export function appendScanPages(
  * page's old entries (matched by `source`) removed and the fresh ones spliced in — every other
  * page's entries in that same flat array are left untouched.
  *
- * @returns `true` if the scan exists, is owned by `userId`, isn't a timesheet, and `pageIndex` is
- * in range; `false` otherwise.
+ * @param allowAnyOwner - True to skip the ownership check entirely (any authenticated user can
+ * rescan a page on any claim, not just its own) — same trust decision as {@link appendScanPages}'s
+ * own param.
+ * @returns `true` if the scan exists (and is owned by `userId`, unless `allowAnyOwner`), isn't a
+ * timesheet, and `pageIndex` is in range; `false` otherwise.
  */
 export function replaceScanPage(
     existingScanId: string,
     userId: number,
     pageIndex: number,
-    opts: { newImageBase64?: string; pageEntries: unknown[]; costUsd: number; durationMs: number }
+    opts: { newImageBase64?: string; pageEntries: unknown[]; costUsd: number; durationMs: number },
+    allowAnyOwner: boolean = false
 ): boolean {
     const scan = getScanById(existingScanId);
-    if (!scan || scan.user_id !== userId || scan.scan_type === "timesheet") return false;
+    if (!scan || (!allowAnyOwner && scan.user_id !== userId) || scan.scan_type === "timesheet") return false;
 
     const result = JSON.parse(scan.result_json) as Record<string, unknown>;
     const pages = (result.pages as Array<Record<string, unknown>> | undefined) ?? [];
